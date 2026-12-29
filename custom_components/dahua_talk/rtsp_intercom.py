@@ -1,15 +1,15 @@
-"""Bộ đàm 16 kHz: máy chủ RTSP nhỏ ngay trong HA nhận tiếng Opus của trình duyệt từ go2rtc.
+"""16 kHz intercom: lightweight RTSP server inside HA receiving browser Opus audio from go2rtc.
 
-Vì sao: đường ``exec:`` của go2rtc (``intercom.py``) chỉ đi được G.711 8 kHz — WebRTC của go2rtc
-1.9.14 chỉ nhận từ trình duyệt Opus 48 kHz / PCMU / PCMA 8 kHz, còn ``exec`` ghi gói trần vào
-stdin không giữ ranh giới gói nên Opus không giải mã được. Nguồn RTSP có rãnh kênh ngược (kiểu
-ONVIF, ``a=sendonly``) khai ``opus/48000/2`` thì go2rtc chọn Opus với trình duyệt và chuyển
-nguyên từng gói RTP sang (đo 29/09/2026: 379 gói PT 96 qua kênh xen TCP). Tích hợp giải mã bằng
-PyAV (HA có sẵn cho ``stream``) ra PCM đúng tần số loa (16 kHz với Imou 8086 / HCNetSDK) —
-tiếng không còn bị cắt ở 4 kHz.
+Why: go2rtc's ``exec:`` path (``intercom.py``) is limited to 8 kHz G.711 — go2rtc 1.9.14 WebRTC
+only accepts Opus 48 kHz / PCMU / PCMA 8 kHz from the browser, and ``exec`` writes raw packets to
+stdin without packet boundaries so Opus cannot be decoded. Advertising an ONVIF-style backchannel
+RTSP source (``a=sendonly``) with ``opus/48000/2`` makes go2rtc negotiate Opus with the browser
+and forward intact RTP packets (measured 2026-09-29: 379 PT-96 packets interleaved over TCP).
+This integration decodes them with PyAV (bundled in HA for ``stream``) into PCM matching the
+speaker sample rate (16 kHz for Imou 8086 / HCNetSDK) — avoiding the 4 kHz cutoff.
 
-Dòng dán vào go2rtc.yaml: ``rtsp://<HA>:8557/<entry_id>/<khoá>#backchannel=1`` (khoá bộ đàm
-riêng từng camera, như đường HTTP). Chỉ nhận RTP xen trong kết nối TCP (go2rtc mặc định vậy).
+Line to paste into go2rtc.yaml: ``rtsp://<HA>:8557/<entry_id>/<key>#backchannel=1`` (per-camera
+intercom key, same as HTTP path). Accepts TCP-interleaved RTP only (go2rtc's default).
 """
 
 from __future__ import annotations
@@ -23,12 +23,13 @@ from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
 from .intercom import CONF_INTERCOM_KEY, Intercom
+from .error_logging import log_exception
 
 _LOGGER = logging.getLogger(__name__)
 
 CONG_RTSP = 8557
 _PT_OPUS = 96
-#: Một khối yêu cầu RTSP (dòng đầu + header) dài hơn ngần này là không phải go2rtc — ngắt.
+#: Any RTSP request block (request line + headers) longer than this is not go2rtc — disconnect.
 _TOI_DA_YEU_CAU = 8192
 _SDP = ("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=dahua_talk\r\nt=0 0\r\n"
         f"m=audio 0 RTP/AVP {_PT_OPUS}\r\na=rtpmap:{_PT_OPUS} opus/48000/2\r\n"
@@ -36,17 +37,17 @@ _SDP = ("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=dahua_talk\r\nt=0 0\r\n"
 
 
 def co_giai_ma_opus() -> bool:
-    """HA có PyAV kèm bộ giải mã Opus (bản HA chính thức luôn có — ``stream`` dùng)."""
+    """Return True if HA provides PyAV with an Opus decoder (official HA builds always include it for ``stream``)."""
     try:
         import av
         av.CodecContext.create("opus", "r")
-    except Exception:  # noqa: BLE001 — thiếu thư viện hay thiếu codec đều là "không dùng được"
+    except Exception:  # noqa: BLE001 — missing library or missing codec both mean unusable
         return False
     return True
 
 
 class GiaiMaOpus:
-    """Gói Opus (RTP payload) → PCM16 LE mono ``tan_so`` Hz."""
+    """Opus packet (RTP payload) -> PCM16 LE mono at ``tan_so`` Hz."""
 
     def __init__(self, tan_so: int) -> None:
         import av
@@ -61,16 +62,16 @@ class GiaiMaOpus:
                 for k in self._doi.resample(khung):
                     ra.append(bytes(k.planes[0])[: k.samples * 2])
         except self._av.FFmpegError:
-            return b""                               # gói hỏng: bỏ, không giết cả phiên
+            return b""                               # corrupt packet: drop without killing the session
         return b"".join(ra)
 
 
 def tai_trong_rtp(goi: bytes) -> tuple[int, bytes] | None:
-    """(PT, dữ liệu) của một gói RTP; không phải RTP v2 hợp lệ thì None."""
+    """Return (PT, payload) of an RTP packet, or None if not a valid RTP v2 packet."""
     if len(goi) < 12 or goi[0] >> 6 != 2:
         return None
     dau = 12 + 4 * (goi[0] & 0x0F)
-    if goi[0] & 0x10:                                # phần mở rộng
+    if goi[0] & 0x10:                                # header extension
         if len(goi) < dau + 4:
             return None
         dau += 4 + 4 * int.from_bytes(goi[dau + 2:dau + 4], "big")
@@ -79,7 +80,7 @@ def tai_trong_rtp(goi: bytes) -> tuple[int, bytes] | None:
 
 
 class MayChuBoDam:
-    """Máy chủ RTSP cổng ``CONG_RTSP`` cho mọi camera của tích hợp (một cổng, phân theo đường)."""
+    """RTSP server on ``CONG_RTSP`` shared across all cameras of the integration (routed by URL path)."""
 
     def __init__(self, hass: HomeAssistant, port: int = CONG_RTSP) -> None:
         self.hass, self.port = hass, port
@@ -109,7 +110,7 @@ class MayChuBoDam:
             await sv.wait_closed()
 
     def _loa(self, url: str):
-        """``rtsp://host:cổng/<entry_id>/<khoá>[/trackID=0]`` → Speaker của camera, sai khoá thì None."""
+        """Resolve ``rtsp://host:port/<entry_id>/<key>[/trackID=0]`` to the camera's Speaker, or None if invalid."""
         phan = [x for x in urlsplit(url).path.split("/") if x]
         if len(phan) < 2:
             return None
@@ -123,14 +124,14 @@ class MayChuBoDam:
         return (entry.title, data.speaker) if data is not None else None
 
     async def _ket_noi(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
-        loa = None                                   # (tên, Speaker) sau DESCRIBE đúng khoá
-        kenh = 0                                     # kênh xen của RTP (SETUP interleaved=a-b)
+        loa = None                                   # (name, Speaker) after DESCRIBE with valid key
+        kenh = 0                                     # interleaved RTP channel (SETUP interleaved=a-b)
         phien: Intercom | None = None
         giai_ma: GiaiMaOpus | None = None
         try:
             while True:
                 dau = await r.readexactly(1)
-                if dau == b"$":                      # gói RTP xen trong TCP
+                if dau == b"$":                      # TCP-interleaved RTP packet
                     ch_n = await r.readexactly(3)
                     goi = await r.readexactly(int.from_bytes(ch_n[1:3], "big"))
                     rtp = tai_trong_rtp(goi) if ch_n[0] == kenh and phien else None
@@ -172,6 +173,7 @@ class MayChuBoDam:
                     ten, speaker = loa
                     if phien is None:
                         phien = Intercom(self.hass, speaker, speaker.tan_so)
+                        await phien.async_open()
                         giai_ma = GiaiMaOpus(speaker.tan_so)
                         _LOGGER.debug("intercom %s: RTSP open (Opus → %s Hz)", ten, speaker.tan_so)
                     them = "Session: 1\r\n"
@@ -183,8 +185,10 @@ class MayChuBoDam:
                 await w.drain()
                 if ma.startswith(("404", "454")):
                     return
-        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError):
+        except (asyncio.IncompleteReadError, ConnectionError):
             pass
+        except Exception as exc:
+            log_exception(_LOGGER, "RTSP human intercom request failed", exc)
         finally:
             if phien is not None:
                 await phien.async_close()
@@ -194,6 +198,6 @@ class MayChuBoDam:
 
 def go2rtc_rtsp_source(entry_id: str, key: str, host: str = "127.0.0.1",
                        port: int = CONG_RTSP) -> str:
-    """Dòng nguồn go2rtc cho bộ đàm 16 kHz. ``#backchannel=1`` ghi rõ: go2rtc tắt kênh ngược của
-    nguồn RTSP hễ URL có tuỳ chọn ``#`` nào khác (internal/rtsp/rtsp.go)."""
+    """go2rtc source line for 16 kHz intercom. ``#backchannel=1`` is explicit: go2rtc disables
+    the RTSP backchannel whenever the URL contains any other ``#`` option (internal/rtsp/rtsp.go)."""
     return f"rtsp://{host}:{port}/{entry_id}/{key}#backchannel=1"

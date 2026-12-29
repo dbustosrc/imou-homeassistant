@@ -1,4 +1,4 @@
-"""Nạp tích hợp: đủ thực thể, loa phát được, tắt mic, hội thoại nối tiếp."""
+"""Integration setup: all entities created, speaker plays URLs, mic mute, follow-up conversation."""
 
 import asyncio
 from unittest import mock
@@ -30,7 +30,8 @@ async def test_du_thuc_the_cua_mot_camera(hass):
     await _nap(hass, muc)
     reg = er.async_get(hass)
     loai = sorted(e.entity_id.split(".")[0] for e in er.async_entries_for_config_entry(reg, muc.entry_id))
-    assert loai == ["assist_satellite", "media_player", "number", "number", "select", "select", "switch", "switch"]
+    assert loai == ["assist_satellite", "media_player", "number", "number", "select", "select",
+                    "switch", "switch", "switch", "switch"]
 
 
 async def test_loa_phat_url_va_tat_mic(hass):
@@ -52,7 +53,7 @@ async def test_loa_phat_url_va_tat_mic(hass):
 
 
 async def test_cau_tra_loi_hoi_lai_thi_luot_sau_nghe_thang(hass):
-    """``continue_conversation`` → lượt sau bắt đầu từ STT, không cần từ gọi."""
+    """``continue_conversation`` -> next turn starts directly at STT without wake word."""
     muc = _muc(mic="http://mic")
     lan: list[PipelineStage] = []
 
@@ -73,7 +74,7 @@ async def test_cau_tra_loi_hoi_lai_thi_luot_sau_nghe_thang(hass):
     with mock.patch.object(sat.DahuaTalkSatellite, "async_accept_pipeline_from_satellite", gia_accept), \
             mock.patch.object(sat.DahuaTalkSatellite, "_doc_mic", mic_gia):
         await _nap(hass, muc)
-        # Lượt hỏi lại (STT) chạy NGAY; lượt thường sau đó cách tối thiểu 1 giây.
+        # Follow-up turn (STT) runs immediately; the subsequent normal turn waits at least 1 s.
         for _ in range(300):
             if len(lan) >= 3:
                 break
@@ -83,10 +84,10 @@ async def test_cau_tra_loi_hoi_lai_thi_luot_sau_nghe_thang(hass):
 
 
 async def test_tang_mic_ap_vao_ffmpeg_va_doi_la_mo_lai(hass):
-    """Mic camera nhỏ: phải tăng được trong HA (đo thật cần +18 dB ở 3 m)."""
+    """Quiet camera mic: must support gain in HA (measured +18 dB needed at 3 m)."""
     from custom_components.dahua_talk.assist_satellite import loc_mic
 
-    assert loc_mic(0) == "highpass=f=80"                 # luôn bỏ DC, không tăng
+    assert loc_mic(0) == "highpass=f=80"                 # always removes DC offset, no gain
     assert loc_mic(18).startswith("highpass=f=80,volume=18dB,alimiter=")
 
     muc = _muc(mic="http://mic")
@@ -112,7 +113,7 @@ async def test_tang_mic_ap_vao_ffmpeg_va_doi_la_mo_lai(hass):
     that = asyncio.create_subprocess_exec
 
     async def exec_gia(*lenh, **kw):
-        if "-af" not in lenh:                 # không phải lệnh đọc mic (vd ffmpeg -version của HA)
+        if "-af" not in lenh:                 # not the mic reader command (e.g. HA's ffmpeg -version)
             return await that(*lenh, **kw)
         lenh_da_chay.append(list(lenh))
         return ProcGia()
@@ -143,9 +144,9 @@ async def test_tang_mic_ap_vao_ffmpeg_va_doi_la_mo_lai(hass):
 
 
 async def test_pipeline_loi_ngay_khong_quay_vong_lam_treo_ha(hass, caplog):
-    """Sự cố thật: HA mới cài, pipeline chưa có từ gọi → pipeline báo lỗi và kết thúc
-    trong vài mili-giây; vòng nghe mở lại tức thì → hàng nghìn lượt/giây, HA treo cứng.
-    Nay lỗi thì nghỉ (5 s, tăng dần) và báo MỘT dòng cảnh báo."""
+    """Real incident: fresh HA install with no wake-word engine -> pipeline fails in milliseconds
+    and the loop restarted immediately at thousands of runs/s, freezing HA. Now backs off (5 s,
+    exponential) and logs a throttled warning."""
     muc = _muc(mic="http://mic")
     lan = []
 
@@ -167,11 +168,15 @@ async def test_pipeline_loi_ngay_khong_quay_vong_lam_treo_ha(hass, caplog):
         await hass.config_entries.async_unload(muc.entry_id)
     assert so_lan == 1, f"{so_lan} lượt trong 0,5 s — vòng nghe đang quay vòng"
     canh_bao = [r for r in caplog.records if "Assist pipeline error" in r.getMessage()]
-    assert len(canh_bao) == 1 and "No wake word engine" in canh_bao[0].getMessage()
+    # Preserve the original error payload and a separate throttled retry warning.
+    errors = [r for r in canh_bao if r.levelname == "ERROR"]
+    warnings = [r for r in canh_bao if r.levelname == "WARNING"]
+    assert len(errors) == len(warnings) == 1
+    assert all("No wake word engine" in r.getMessage() for r in canh_bao)
 
 
 async def test_pipeline_ket_thuc_ngay_khong_loi_van_cach_toi_thieu(hass):
-    """Kể cả lượt kết thúc ngay mà KHÔNG báo lỗi, hai lượt vẫn cách nhau ≥ 1 giây."""
+    """Even if a turn ends immediately without error, consecutive runs are spaced by at least 1 s."""
     muc = _muc(mic="http://mic")
     lan = []
 
@@ -192,8 +197,8 @@ async def test_pipeline_ket_thuc_ngay_khong_loi_van_cach_toi_thieu(hass):
 
 
 async def test_pipeline_loi_thi_dung_doc_mic_trong_luc_nghi(hass):
-    """Đo trên máy ARM: pipeline lỗi mà ffmpeg vẫn kéo tiếng mic về liên tục (2,3% CPU
-    + băng thông) cho không ai dùng. Nghỉ vì lỗi thì tắt ffmpeg, hết nghỉ mới mở lại."""
+    """Measured on ARM: during pipeline errors ffmpeg kept streaming mic audio continuously (2.3% CPU
+    + bandwidth) for nobody. Stop ffmpeg during error backoff and reopen afterward."""
     muc = _muc(mic="http://mic")
     tien_trinh = []
 
@@ -224,7 +229,7 @@ async def test_pipeline_loi_thi_dung_doc_mic_trong_luc_nghi(hass):
         return p
 
     async def accept_loi(self, audio_stream, start_stage=PipelineStage.STT, **_kw):
-        await asyncio.sleep(0.05)          # để ffmpeg kịp mở như ngoài đời
+        await asyncio.sleep(0.05)          # let ffmpeg start just like in production
         self.on_pipeline_event(PipelineEvent(PipelineEventType.ERROR,
                                              {"code": "x", "message": "no stt"}))
 
@@ -241,8 +246,8 @@ async def test_pipeline_loi_thi_dung_doc_mic_trong_luc_nghi(hass):
 
 
 async def test_o_chon_chua_san_sang_thi_ha_dung_mac_dinh(hass):
-    """Sự cố thật 26/09/2026: nạp lại tích hợp, lượt nghe đầu đọc ô chọn còn "unavailable"
-    → HA ném "'unavailable' is not a valid VadSensitivity", vệ tinh tắt mic nghỉ tăng dần."""
+    """Real incident 2026-09-26: on reload, the first turn read selector state "unavailable" and HA
+    raised "'unavailable' is not a valid VadSensitivity", pushing the satellite into error backoff."""
     muc = _muc()
     await _nap(hass, muc)
     reg = er.async_get(hass)
@@ -254,12 +259,50 @@ async def test_o_chon_chua_san_sang_thi_ha_dung_mac_dinh(hass):
     assert sat.vad_sensitivity_entity_id == vad
     hass.states.async_set(vad, "unavailable")
     assert sat.vad_sensitivity_entity_id is None
-    assert sat._resolve_vad_sensitivity() > 0          # HA dùng mặc định, không ném lỗi
+    assert sat._resolve_vad_sensitivity() > 0          # HA falls back to default without raising
+
+
+async def test_selected_pipeline_resolves_through_native_entry_without_camera_audio(hass):
+    """Regression: valid pipeline selectors must not raise missing-state NameError."""
+    from homeassistant.components.assist_satellite import entity as native_satellite
+
+    entry = _muc()
+    await _nap(hass, entry)
+    registry = er.async_get(hass)
+    entities = er.async_entries_for_config_entry(registry, entry.entry_id)
+    satellite_id = next(e.entity_id for e in entities if e.domain == "assist_satellite")
+    satellite = hass.data["entity_components"]["assist_satellite"].get_entity(satellite_id)
+    pipeline_selector = next(e.entity_id for e in entities if e.unique_id.endswith("-pipeline"))
+    vad_selector = next(e.entity_id for e in entities if e.unique_id.endswith("-vad_sensitivity"))
+    selected = mock.Mock(name="selected_pipeline")
+    selected.name = "Doorbell test"
+    selected.id = "doorbell-test-pipeline"
+    accepted = []
+
+    async def audio():
+        yield b"\0\0" * 160
+
+    async def native_provider_sink(_hass, **kwargs):
+        chunks = [chunk async for chunk in kwargs["stt_stream"]]
+        accepted.append((kwargs["pipeline_id"], sum(map(len, chunks))))
+
+    with mock.patch.object(native_satellite, "async_get_pipelines", return_value=[selected]):
+        for state in ("unknown", "unavailable"):
+            hass.states.async_set(pipeline_selector, state)
+            hass.states.async_set(vad_selector, state)
+            assert satellite._resolve_pipeline() is None
+            assert satellite._resolve_vad_sensitivity() > 0
+        hass.states.async_set(pipeline_selector, selected.name)
+        hass.states.async_set(vad_selector, "default")
+        assert satellite._resolve_pipeline() == selected.id
+        with mock.patch.object(native_satellite, "async_pipeline_from_audio_stream", native_provider_sink):
+            await satellite.async_accept_pipeline_from_satellite(audio_stream=audio(), start_stage=PipelineStage.STT)
+    assert accepted == [(selected.id, 320)]
 
 
 async def test_mic_dung_im_thi_mo_lai(hass, caplog):
-    """Sự cố thật 26/09/2026: ffmpeg nối mà không ra byte nào — vệ tinh điếc hàng giờ, log
-    trống. Quá `_MIC_IM_GIAY` không có tiếng thì mở lại và ghi cảnh báo."""
+    """Real incident 2026-09-26: ffmpeg connected but emitted zero bytes — satellite went deaf for
+    hours with empty logs. After ``_MIC_IM_GIAY`` without audio, reopen and log a warning."""
     muc = _muc(mic="http://mic")
     lenh_da_chay: list[list[str]] = []
 
@@ -269,7 +312,7 @@ async def test_mic_dung_im_thi_mo_lai(hass, caplog):
             self.stdout = self
 
         async def readexactly(self, n):
-            await asyncio.Event().wait()                  # đứng: không byte, không đóng
+            await asyncio.Event().wait()                  # stalled: neither bytes nor EOF
 
         def kill(self):
             self.returncode = -9
@@ -304,21 +347,20 @@ async def test_mic_dung_im_thi_mo_lai(hass, caplog):
 
 
 def _ngu_nhanh(ngu_that):
-    """asyncio.sleep rút ngắn cho vòng mở lại mic (nghỉ 2 s) — không đụng các sleep ≤ 0,05 s."""
+    """Shorten asyncio.sleep for the 2 s mic reopen delay without altering sleeps <= 0.05 s."""
     async def ngu(giay, *a, **k):
         return await ngu_that(min(giay, 0.01), *a, **k)
     return ngu
 
 
 async def test_bat_duoc_tu_goi_thi_loa_keu_ting(hass):
-    """Chủ máy 26/09/2026: "khi nó wake up thì có tiếng ting để người dùng còn biết để giao
-    tiếp". Tắt công tắc thì im; lượt kết thúc mà KHÔNG bắt được thì im. Mic bỏ tiếng từ lúc
-    bắt được tới khi tiếng ting DỨT (không tới lúc đóng phiên loa): đo 22:53–22:55 không chặn
-    thì nhận giọng bịa "Không" từ tiếng ting khi chủ máy chưa nói gì."""
+    """Play a chime when wake word is detected so users know it is listening. Switch off = silent;
+    no wake-word match = silent. Mask mic from detection until the chime ends (not session close):
+    without masking, STT hallucinated speech from the chime itself."""
     import time
     from custom_components.dahua_talk import assist_satellite as sat
 
-    pcm = sat.tieng_ting(16000)                 # loa Imou nói qua cổng 8086: 16 kHz
+    pcm = sat.tieng_ting(16000)                 # Imou speaker over port 8086: 16 kHz
     assert 0.25 < len(pcm) / 2 / 16000 < 0.4, "ngắn: camera tắt mic lúc loa phát"
     muc = _muc()
     await _nap(hass, muc)
@@ -338,8 +380,8 @@ async def test_bat_duoc_tu_goi_thi_loa_keu_ting(hass):
         assert tan_so == 16000, "ting sinh đúng tần số loa"
         phat.append(b"".join([c async for c in chunks]))
         assert ve_tinh._chan_ting, "đang kêu ting thì bỏ tiếng mic"
-        loa.het_tieng = time.monotonic()            # gói tiếng cuối vừa gửi
-        await dong_phien.wait()                     # đóng phiên loa còn lâu
+        loa.het_tieng = time.monotonic()            # last audio packet just sent
+        await dong_phien.wait()                     # session teardown takes much longer
         return 0.3
 
     with mock.patch.object(muc.runtime_data.speaker, "async_play_pcm", play_gia):
@@ -362,14 +404,14 @@ async def test_bat_duoc_tu_goi_thi_loa_keu_ting(hass):
 
 
 async def test_hong_sau_khi_da_nghe_thi_nghe_lai_ngay(hass):
-    """Gọi xong không nói gì → STT báo lỗi sau vài giây nghe: không được tắt mic nghỉ 5–60 s
-    (người dùng hay gọi lại liền). Chỉ lượt hỏng NGAY mới nghỉ."""
+    """Wake word followed by silence -> STT fails after a few seconds: must NOT enter 5-60 s error
+    backoff (users often retry right away). Only immediate failures trigger backoff."""
     muc = _muc(mic="http://mic")
     lan: list[float] = []
 
     async def accept_hong_muon(self, audio_stream, start_stage=PipelineStage.STT, **_kw):
         lan.append(self.hass.loop.time())
-        await asyncio.sleep(0.2)                       # "nghe" lâu hơn _LUOT_LOI_NHANH (đã rút)
+        await asyncio.sleep(0.2)                       # "listened" longer than shortened _LUOT_LOI_NHANH
         self.on_pipeline_event(PipelineEvent(PipelineEventType.ERROR,
                                              {"code": "stt-no-text-recognized", "message": "No text"}))
 
@@ -392,7 +434,7 @@ async def test_hong_sau_khi_da_nghe_thi_nghe_lai_ngay(hass):
 
 
 async def test_tts_treo_khong_lam_ve_tinh_ket(hass):
-    """Sự cố thật 26/09/2026: kẹt "Đang phản hồi" 13 phút — luồng TTS không bao giờ đóng."""
+    """Real incident 2026-09-26: stuck in "Responding" for 13 min when the TTS stream never closed."""
     from custom_components.dahua_talk import assist_satellite as sat
 
     muc = _muc()
@@ -414,9 +456,9 @@ async def test_tts_treo_khong_lam_ve_tinh_ket(hass):
 
 
 async def test_tra_loi_khong_lay_duoc_luong_tieng_van_ve_cho(hass):
-    """Sự cố thật 27/09/2026 21:35: câu trả lời có TTS nhưng không lấy được luồng tiếng
-    (``tts.async_get_stream`` trả None) → vệ tinh kẹt «Đang phản hồi» 18 giờ, vì chỉ
-    ``_phat_tts`` báo ``tts_response_finished``. Mọi lượt phải kết thúc bằng trạng thái chờ."""
+    """Real incident 2026-09-27: reply had TTS but ``tts.async_get_stream`` returned None -> satellite
+    stayed stuck in "Responding" for 18 h because only ``_phat_tts`` called ``tts_response_finished``.
+    Every turn must return to idle."""
     muc = _muc(mic="http://mic")
     lan = []
 
@@ -452,8 +494,8 @@ async def test_tra_loi_khong_lay_duoc_luong_tieng_van_ve_cho(hass):
 
 
 async def test_thong_bao_url_treo_thi_co_han_va_mic_nghe_lai(hass):
-    """Phát thông báo bằng URL KHÔNG có hạn: loa treo là ``_dang_noi`` bật mãi — mic bỏ mọi
-    tiếng, vệ tinh điếc mà không báo gì."""
+    """URL announcements must have a timeout: if the speaker hangs, ``_dang_noi`` would stay True
+    forever, muting the mic permanently without logging."""
     from homeassistant.components.assist_satellite import AssistSatelliteAnnouncement
 
     muc = _muc()
@@ -477,8 +519,8 @@ async def test_thong_bao_url_treo_thi_co_han_va_mic_nghe_lai(hass):
 
 
 async def test_nhac_phat_nen_stop_duoc_bai_moi_thay_bai_cu(hass):
-    """Đo 30/09/2026: YouTube đẩy một bài vào loa camera thì lệnh phát treo suốt bài và loa không có
-    Stop — muốn im phải khởi động lại HA. Nhạc phải phát nền, Stop dừng được, bài mới thay bài cũ."""
+    """Measured 2026-09-30: YouTube playback previously blocked for the full track with no Stop
+    button. Music must play in the background, support Stop, and replace the active track cleanly."""
     muc = _muc()
     await _nap(hass, muc)
     reg = er.async_get(hass)
@@ -486,7 +528,7 @@ async def test_nhac_phat_nen_stop_duoc_bai_moi_thay_bai_cu(hass):
               if e.domain == "media_player")
     dang: dict[str, object] = {}
 
-    async def phat_mai(url, huy=None, tu_giay=0.0):   # một "bài" chỉ dứt khi bị dừng
+    async def phat_mai(url, huy=None, tu_giay=0.0):   # a "track" that only ends when stopped
         dang[url] = huy
         while not huy.is_set():
             await asyncio.sleep(0.01)
@@ -510,7 +552,7 @@ async def test_nhac_phat_nen_stop_duoc_bai_moi_thay_bai_cu(hass):
 
 
 async def test_thong_bao_van_cho_phat_xong(hass):
-    """``announce`` (tts.speak, thông báo) chờ phát xong như cũ — các thông báo nối tiếp nhau."""
+    """``announce`` (tts.speak, notifications) still waits for completion so announcements play sequentially."""
     muc = _muc()
     await _nap(hass, muc)
     reg = er.async_get(hass)
@@ -531,7 +573,7 @@ async def test_thong_bao_van_cho_phat_xong(hass):
 
 
 async def test_am_luong_tung_camera_va_nho_qua_khoi_dong_lai(hass):
-    """Chủ máy 30/09/2026: "có thêm được chỉnh volume cho từng cam không" — 50% = tiếng gốc, 100% = +6 dB."""
+    """Per-camera software volume persisted across restarts — 50% = unity gain, 100% = +6 dB."""
     from homeassistant.core import State
     from pytest_homeassistant_custom_component.common import mock_restore_cache
 
@@ -551,8 +593,7 @@ async def test_am_luong_tung_camera_va_nho_qua_khoi_dong_lai(hass):
 
 
 async def test_tam_dung_phat_tiep_va_thong_bao_chen_ngang(hass):
-    """Chủ máy 30/09/2026: "khi phát tts thì dừng nhạc, xong tts phát tiếp"; "nút stop, play trên media cam phải
-    hoạt động bình thường" — Pause nhớ chỗ, Play phát tiếp từ đó; thông báo chen ngang rồi nhạc chạy tiếp."""
+    """Pause/Play resume from the saved offset; interrupting announcements pause music and resume afterward."""
     from types import SimpleNamespace
 
     from custom_components.dahua_talk import media_player as mpmod
@@ -605,7 +646,7 @@ async def test_tam_dung_phat_tiep_va_thong_bao_chen_ngang(hass):
 
 
 async def test_stop_khong_treo_khi_luong_phat_ket(hass):
-    """Luồng phát kẹt (đo 30/09/2026 trên máy thật: loa «playing» 3 giờ) thì Stop vẫn trả về và loa về idle."""
+    """When playback hangs (measured 2026-09-30: stuck "playing" for 3 h), Stop still returns and resets to idle."""
     from custom_components.dahua_talk import media_player as mpmod
 
     muc = _muc()
@@ -615,7 +656,7 @@ async def test_stop_khong_treo_khi_luong_phat_ket(hass):
               if e.domain == "media_player")
 
     async def ket(url, huy=None, tu_giay=0.0):
-        await asyncio.sleep(3600)           # không nhìn cờ dừng
+        await asyncio.sleep(3600)           # ignores abort flag
 
     with mock.patch.object(muc.runtime_data.speaker, "async_play_url", ket), \
             mock.patch.object(mpmod, "_CHO_DUNG_GIAY", 0.1):
@@ -628,8 +669,8 @@ async def test_stop_khong_treo_khi_luong_phat_ket(hass):
 
 
 async def test_camera_cat_giua_bai_thi_noi_lai_phat_tiep(hass):
-    """Đo 30/09/2026 21:19: Imou cắt cổng 8086 sau ~70 s ("Broken pipe") và nhạc im luôn — chủ máy: "đang phát nhạc
-    local thì dừng không thấy phát nữa". Nay nối lại phát tiếp đúng chỗ; camera từ chối ngay thì thôi, không thử mãi."""
+    """Measured 2026-09-30: Imou dropped port 8086 after ~70 s ("Broken pipe") and music stopped.
+    Reconnect and resume from the exact offset; stop immediately if the camera refuses right away."""
     from types import SimpleNamespace
 
     from custom_components.dahua_talk import media_player as mpmod
@@ -646,9 +687,9 @@ async def test_camera_cat_giua_bai_thi_noi_lai_phat_tiep(hass):
     async def phat(url, huy=None, tu_giay=0.0):
         lan.append(tu_giay)
         if len(lan) == 1:
-            gio[0] += 70.0                     # phát được 70 s rồi camera cắt
+            gio[0] += 70.0                     # played 70 s before camera dropped channel
             raise TalkError("camera stopped taking audio on port 8086 (Broken pipe)")
-        raise TalkError("camera refused talk on port 8086 (code 503)")     # từ chối ngay
+        raise TalkError("camera refused talk on port 8086 (code 503)")     # immediate refusal
 
     with mock.patch.object(muc.runtime_data.speaker, "async_play_url", phat), \
             mock.patch.object(mpmod, "time", SimpleNamespace(monotonic=lambda: gio[0])):
@@ -661,7 +702,7 @@ async def test_camera_cat_giua_bai_thi_noi_lai_phat_tiep(hass):
 
 
 async def test_bao_vi_tri_va_tua(hass):
-    """Chủ máy 30/09/2026: "chế độ chỉ nghe không có thanh tua nhạc" — loa phải báo vị trí + bài đang phát và nhận SEEK."""
+    """Report media_position and media_content_id and support SEEK so player cards render a seek bar."""
     from types import SimpleNamespace
 
     from custom_components.dahua_talk import media_player as mpmod
@@ -696,8 +737,8 @@ async def test_bao_vi_tri_va_tua(hass):
 
 
 async def test_issue4_ffmpeg_khong_thoat_van_mo_lai_mic(hass, caplog):
-    """Issue #4 (29/09/2026): sau «no audio from mic … reopening» vệ tinh điếc hẳn, không còn ffmpeg, không log — chờ
-    `proc.wait()` vô hạn. Nay chờ có hạn: ffmpeg không thoát vẫn ghi log và mở lại mic."""
+    """Issue #4 (2026-09-29): after "no audio from mic ... reopening", ``proc.wait()`` hung forever and
+    left the satellite deaf with no ffmpeg or logs. Now waits with a timeout, logs, and reopens the mic."""
     muc = _muc(mic="http://mic")
     lenh_da_chay: list[list[str]] = []
 
@@ -710,10 +751,10 @@ async def test_issue4_ffmpeg_khong_thoat_van_mo_lai_mic(hass, caplog):
             await asyncio.Event().wait()
 
         def kill(self):
-            pass                                          # bị kill mà pipe không đóng
+            pass                                          # killed, but pipe stays open
 
         async def wait(self):
-            await asyncio.Event().wait()                  # không bao giờ xong
+            await asyncio.Event().wait()                  # never completes
 
     that = asyncio.create_subprocess_exec
 
@@ -743,8 +784,8 @@ async def test_issue4_ffmpeg_khong_thoat_van_mo_lai_mic(hass, caplog):
 
 
 async def test_issue3_che_mic_theo_trang_thai_loa(hass):
-    """Issue #3: đuôi câu trả lời lọt vào mic vì mic mở lại trước khi loa phát xong; phát qua media_player thì mic
-    không được che chút nào. Nay mic bị bỏ khi loa đang phát và thêm `che_mic_giay` sau gói tiếng cuối."""
+    """Issue #3: reply tail leaked into the mic because the mic resumed before speaker playback ended,
+    and media_player playback did not mask the mic at all. Now masks while playing plus ``che_mic_giay``."""
     import time as _t
 
     from custom_components.dahua_talk import che_mic_mac_dinh

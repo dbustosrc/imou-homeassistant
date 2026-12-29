@@ -41,6 +41,7 @@
           "host": "Camera IP",
           "port": "Talk port",
           "rtsp_path": "RTSP stream path",
+          "rtsp_profile": "RTSP audio profile",
           "username": "Username",
           "password": "Password",
           "mic_url": "Mic audio URL (optional)"
@@ -53,6 +54,7 @@
           "host": "Camera IP",
           "port": "Talk port",
           "rtsp_path": "RTSP stream path",
+          "rtsp_profile": "RTSP audio profile",
           "username": "Username",
           "mic_url": "Mic audio URL (optional)",
           "password": "Password / verification code (empty = keep)",
@@ -64,7 +66,8 @@
       "invalid_auth": "The camera refused the login (it locks the session after a few wrong passwords — check before retrying).",
       "cannot_connect": "Cannot reach the camera's talk port.",
       "invalid_mic_url": "Mic URL must start with rtsp://, http:// or https://",
-      "no_backchannel": "The camera speaks RTSP but this stream has no audio backchannel. EZVIZ / Hikvision: copy the lib folder of Hikvision \"Device Network SDK (Linux 64-bit)\" to /config/hcnetsdk/lib — the speaker then works through the SDK on port 8000."
+      "no_backchannel": "The camera speaks RTSP but this stream has no audio backchannel. EZVIZ / Hikvision: copy the lib folder of Hikvision \"Device Network SDK (Linux 64-bit)\" to /config/hcnetsdk/lib — the speaker then works through the SDK on port 8000.",
+      "reolink_sdk_missing": "Configure the official Reolink integration before selecting the hybrid Baichuan profile."
     },
     "abort": {
       "already_configured": "This camera is already added.",
@@ -94,6 +97,12 @@
       },
       "wake_sound": {
         "name": "Wake sound"
+      },
+      "on_demand_mode": {
+        "name": "On-demand microphone mode"
+      },
+      "auto_resume_playback": {
+        "name": "Auto-resume playback on drop"
       }
     },
     "media_player": {
@@ -124,6 +133,30 @@
           "description": "Leave empty when go2rtc shares HA's network (go2rtc add-on). go2rtc on another machine/VM or inside Frigate: HA's LAN address, e.g. http://192.168.1.10:8123."
         }
       }
+    },
+    "abort_session": {
+      "name": "Abort active session",
+      "description": "Immediately abort active talkback, announcements, TTS, and microphone capture, optionally inhibiting automated sessions for a bounded period."
+    },
+    "release_inhibit": {
+      "name": "Release session inhibition",
+      "description": "Clear an active human-takeover inhibition window so automated sessions may run again."
+    },
+    "restore_inhibit": {
+      "name": "Restore session inhibition",
+      "description": "Restore a persisted UTC inhibition deadline after Home Assistant startup or integration reload."
+    },
+    "begin_audio_session": {
+      "name": "Acquire audio session",
+      "description": "Acquire a cancellable technical audio lease."
+    },
+    "listen_and_respond": {
+      "name": "Listen and respond once",
+      "description": "Run one native Assist turn and return raw STT and intent output."
+    },
+    "end_audio_session": {
+      "name": "Release audio session",
+      "description": "Release only the current caller's audio lease."
     }
   }
 }

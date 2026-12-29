@@ -1,24 +1,23 @@
-"""Nói ra loa camera Hikvision / EZVIZ qua HCNetSDK (cổng thiết bị 8000).
+"""Speak to Hikvision / EZVIZ cameras via HCNetSDK (device port 8000).
 
-Python thuần phía HA — cùng giao diện với ``talk.TalkSession`` (``with``, ``send_pcm``, ``close``,
-``tan_so``). Vì sao cần: EZVIZ H6C (đo 28/09/2026) KHÔNG có đường nói nào khác — RTSP không có
-kênh ngược, không ONVIF, cổng HTTP/ISAPI bị khoá; có đời EZVIZ nhận kênh ngược RTSP nhưng loa
-câm (issue #1). HCNetSDK qua cổng 8000 thì mở được kênh đàm thoại và loa phát thật.
+Pure Python on the HA side — same interface as ``talk.TalkSession`` (``with``, ``send_pcm``, ``close``,
+``tan_so``). Why it is needed: EZVIZ H6C (measured 2026-09-28) has NO other talk path — no RTSP
+backchannel, no ONVIF, HTTP/ISAPI blocked; some EZVIZ models accept RTSP backchannel but emit no
+sound (issue #1). HCNetSDK over port 8000 opens two-way audio and actually drives the speaker.
 
-HCNetSDK là thư viện dựng cho glibc, còn container HA (cả HA OS) chạy Alpine (musl) — không nạp
-được trực tiếp. Tích hợp mang theo chương trình ``hik/hik_noi-<kiến trúc>`` (mã nguồn
-``hik/hik_noi.c``) và bộ glibc nhỏ ``hik/glibc-<kiến trúc>``; chạy qua trình nạp glibc đi kèm
-(đã thử trong container HA Alpine: chạy được). Bản thân HCNetSDK KHÔNG nằm trong repo này (bản
-quyền Hikvision): ``sdk_tai`` tự tải gói ``lib`` vào ``/config/hcnetsdk/lib`` từ repo riêng
-``TriTue2011/hcnetsdk-linux``, hoặc người dùng tự chép.
+HCNetSDK is built for glibc, whereas HA containers (including HA OS) run Alpine (musl) and cannot
+load it directly. The integration bundles ``hik/hik_noi-<arch>`` (source ``hik/hik_noi.c``) and a
+minimal glibc runtime ``hik/glibc-<arch>``, launched via the bundled glibc loader (verified on HA
+Alpine). HCNetSDK itself is NOT in this repo (Hikvision proprietary): ``sdk_tai`` auto-downloads
+``lib`` into ``/config/hcnetsdk/lib`` from ``TriTue2011/hcnetsdk-linux``, or users copy it manually.
 
-Luồng: PCM16 ``tan_so`` → ffmpeg của HA mã hoá theo mã camera đòi (AAC ADTS / G.711) → khung
-→ chương trình trợ giúp (giữ nhịp thời gian thực) → ``NET_DVR_VoiceComSendData``.
+Pipeline: PCM16 ``tan_so`` -> HA ffmpeg encodes camera's codec (AAC ADTS / G.711) -> framed packets
+-> helper process (real-time pacing) -> ``NET_DVR_VoiceComSendData``.
 
-Chương trình trợ giúp SỐNG GIỮA CÁC LƯỢT NÓI (giữ đăng nhập), mỗi lượt chỉ mở / đóng kênh đàm
-thoại. Đo 29/09/2026 trên H6C: đăng nhập 0,6–1,3 s, đăng xuất 0,5 s, mở kênh 0,02–0,27 s. Đăng
-nhập lại mỗi lượt thì tiếng bộ đàm dồn hàng đợi suốt lúc ấy và cả câu phát trễ theo. Ngồi yên
-``NGHI_GIAY`` thì nó tự đăng xuất và thoát; lượt sau dựng lại.
+The helper process STAYS ALIVE BETWEEN TURNS (keeping the login), opening/closing only the voice
+channel per turn. Measured 2026-09-29 on H6C: login takes 0.6-1.3 s, logout 0.5 s, channel open
+0.02-0.27 s. Re-logging on every turn queues intercom audio and adds lag to the whole utterance.
+After ``NGHI_GIAY`` seconds idle it logs out and exits automatically; the next turn respawns it.
 """
 
 from __future__ import annotations
@@ -38,16 +37,16 @@ from .talk import AuthError, TalkError
 
 CONG_HIK = 8000
 _THU_MUC = Path(__file__).parent / "hik"
-#: Chờ chương trình trợ giúp đăng nhập / mở kênh đàm thoại tối đa ngần này giây.
+#: Maximum seconds to wait for the helper to log in or open the voice channel.
 _CHO_MO_GIAY = 15.0
-#: ``send_pcm`` chỉ đi trước thời gian thực ngần này giây (mốc "ting dứt" dựa vào lúc nó trả về).
+#: Maximum lead ahead of real time for ``send_pcm`` (post-chime mic masking relies on return timing).
 _DI_TRUOC = 0.15
 _TOI_DA_GIAY = 300.0
-#: Kênh đóng mà ngồi yên ngần này giây thì chương trình trợ giúp đăng xuất và thoát.
+#: Idle timeout (seconds) with channel closed before the helper logs out and exits.
 NGHI_GIAY = 60
-#: Còn ngần này giây nữa là nó tự thoát thì thôi dùng lại — tránh gửi lệnh đúng lúc nó đang thoát.
+#: Safety margin (seconds) before idle exit to avoid sending commands while the helper is exiting.
 _BIEN_NGHI = 5.0
-#: Camera vừa đóng kênh thì chờ nó nhả kênh tối đa ngần này giây trước khi báo hỏng.
+#: Maximum seconds to wait for a camera to release a recently closed voice channel before failing.
 _CHO_NHA_KENH = 3.0
 _MO_KENH = struct.pack(">I", 0xFFFFFFFF)
 _DONG_KENH = struct.pack(">I", 0)
@@ -58,7 +57,7 @@ def kien_truc() -> str:
 
 
 def sdk_san_sang(sdk_dir: str) -> bool:
-    """Đủ để nói qua HCNetSDK: có SDK người dùng chép vào và có bản trợ giúp cho máy này."""
+    """Return True if HCNetSDK is ready: both the SDK library and the helper binary for this arch exist."""
     return (Path(sdk_dir) / "libhcnetsdk.so").is_file() and (
         _THU_MUC / f"hik_noi-{kien_truc()}").is_file()
 
@@ -71,7 +70,7 @@ def _lenh(host: str, port: int, username: str, sdk_dir: str) -> list[str]:
     if nap is None or not tro_giup.is_file():
         raise TalkError(f"no HCNetSDK helper for this machine ({ak})")
     for tep in (nap, tro_giup):
-        # HACS / giải nén có thể làm mất bit chạy — đặt lại thay vì báo "Permission denied".
+        # HACS / archive extraction may strip execute bits — restore them instead of failing with Permission denied.
         if not os.access(tep, os.X_OK):
             tep.chmod(tep.stat().st_mode | 0o111)
     thu_vien = ":".join([str(glibc), sdk_dir, str(Path(sdk_dir) / "HCNetSDKCom")])
@@ -79,10 +78,10 @@ def _lenh(host: str, port: int, username: str, sdk_dir: str) -> list[str]:
 
 
 class TroGiup:
-    """Một chương trình trợ giúp đang sống: đã đăng nhập camera, mở / đóng kênh theo lệnh.
+    """A live helper process: logged into the camera, opening/closing voice channels on command.
 
-    Dựng xong là đã đăng nhập (``ma``, ``tan_so`` = mã và tần số camera đòi); đăng nhập hỏng
-    thì ném ``AuthError`` / ``TalkError``."""
+    Once constructed, login has succeeded (``ma``, ``tan_so`` = camera's required codec and sample rate);
+    login failure raises ``AuthError`` / ``TalkError``."""
 
     def __init__(self, host: str, port: int, username: str, password: str, sdk_dir: str) -> None:
         r, w = os.pipe()
@@ -98,9 +97,9 @@ class TroGiup:
             raise
         finally:
             os.close(w)
-        #: ``time.monotonic()`` lúc kênh đóng lần gần nhất (mốc tính ngồi yên).
+        #: ``time.monotonic()`` when the channel was last closed (idle timer reference).
         self.ranh_tu = time.monotonic()
-        # Thu dọn ngay khi nó tự thoát vì ngồi yên (issue #2: camera lâu không nói để lại tiến trình <defunct>).
+        # Reap promptly when the helper exits on idle timeout (issue #2: avoided lingering <defunct> zombies).
         threading.Thread(target=self.p.wait, name="dahua-talk-hik-don", daemon=True).start()
         dong = self._doc(_CHO_MO_GIAY)
         if not dong.startswith("SAN "):
@@ -113,7 +112,7 @@ class TroGiup:
         self.tan_so = int(tan_so)
 
     def _doc(self, cho: float) -> str:
-        """Một dòng từ kênh báo; hết giờ hoặc chương trình đã thoát thì trả ""."""
+        """Read one line from the status pipe; returns "" on timeout or helper exit."""
         het = time.monotonic() + cho
         while b"\n" not in self._du:
             con = het - time.monotonic()
@@ -127,8 +126,8 @@ class TroGiup:
         return dong.decode("utf-8", "replace").strip()
 
     def loi_giua_luot(self) -> str:
-        """Đọc KHÔNG CHẶN kênh báo giữa lượt nói: trả dòng «LOI …» nếu chương trình trợ giúp vừa báo (gửi tiếng hỏng,
-        camera rớt kênh đàm thoại), không thì "". Dòng khác giữ lại cho ``_doc``."""
+        """Non-blocking read of the status pipe mid-turn: returns a ``LOI ...`` line if the helper reported
+        a send/channel failure, otherwise "". Other lines are preserved for ``_doc``."""
         while select.select([self._bao], [], [], 0)[0]:
             b = os.read(self._bao, 4096)
             if not b:
@@ -151,16 +150,14 @@ class TroGiup:
             raise TalkError(f"HCNetSDK helper stopped ({exc})") from exc
 
     def dung_lai_duoc(self) -> bool:
-        """Còn sống và còn xa lúc nó tự thoát vì ngồi yên."""
+        """Return True if the helper is alive and well before its idle self-exit deadline."""
         return self.p.poll() is None and time.monotonic() - self.ranh_tu < NGHI_GIAY - _BIEN_NGHI
 
     def mo_kenh(self) -> None:
-        """Mở kênh đàm thoại. Camera vừa đóng kênh chưa nhả xong thì chờ nó nhả rồi mở lại.
+        """Open the voice channel, retrying briefly if the camera is still releasing the previous session.
 
-        Đo 29/09/2026 trên H6C: sau ``StopVoiceCom`` camera cần ~1,2 s mới nhả kênh — mở lại
-        sau 0,2–1 s thì SDK tự chờ (259–1036 ms), mở ngay thì camera từ chối "(mã 29)" (thao tác
-        thất bại). Bộ đàm gặp đúng cảnh ấy khi nói "alo, alo": câu sau mở kênh đúng lúc câu
-        trước vừa đóng và bị mất."""
+        Measured 2026-09-29 on H6C: after ``StopVoiceCom`` the camera needs ~1.2 s to release the channel;
+        reopening immediately returns "(code 29)" (operation failed), causing back-to-back intercom phrases to drop."""
         het = time.monotonic() + _CHO_NHA_KENH
         while True:
             self._gui(_MO_KENH)
@@ -173,7 +170,7 @@ class TroGiup:
             time.sleep(0.3)
 
     def dong_kenh(self, cho: float) -> bool:
-        """Báo hết tiếng; nó phát nốt phần đệm rồi đóng kênh. Trả False nếu không đáp kịp."""
+        """Signal end-of-audio so the helper flushes buffered audio and closes the channel. False on timeout."""
         try:
             self._gui(_DONG_KENH)
         except TalkError:
@@ -183,7 +180,7 @@ class TroGiup:
         return xong
 
     def close(self) -> None:
-        """Đóng stdin → nó đóng kênh (nếu đang mở), đăng xuất, thoát."""
+        """Close stdin so the helper closes any open channel, logs out, and exits."""
         try:
             self.p.stdin.close()
         except OSError:
@@ -199,21 +196,21 @@ class TroGiup:
 
 
 class HikTalkSession:
-    """Một lượt nói qua chương trình trợ giúp đã đăng nhập: mở kênh, gửi tiếng, đóng kênh."""
+    """One talk turn using an already logged-in helper: open channel, stream audio, close channel."""
 
     def __init__(self, tro_giup: TroGiup, *, ffmpeg: str = "ffmpeg") -> None:
         self.tg, self.ffmpeg = tro_giup, ffmpeg
         self.ma, self.tan_so = tro_giup.ma, tro_giup.tan_so
-        self.hong = False                            # chương trình trợ giúp không đáp lúc đóng
+        self.hong = False                            # helper failed to reply while closing
         self._ff: subprocess.Popen | None = None
         self._luong: threading.Thread | None = None
         self._t_dau: float | None = None
         self._da_ghi = 0.0
-        #: Lỗi luồng chuyển khung (chương trình trợ giúp chết…) — ``send_pcm`` ném ra thay vì kẹt ở stdin ffmpeg.
+        #: Frame-forwarding thread error (helper died, etc.) — raised by ``send_pcm`` instead of stalling ffmpeg stdin.
         self._loi: BaseException | None = None
 
     def __enter__(self) -> HikTalkSession:
-        # ffmpeg khởi động song song với lúc camera mở kênh (mã đã biết từ lúc đăng nhập).
+        # Start ffmpeg in parallel with channel open (codec is already known from login).
         ra = (["-c:a", "aac", "-b:a", "32k", "-f", "adts"] if self.ma == "AAC" else
               ["-c:a", "pcm_mulaw" if self.ma == "G711U" else "pcm_alaw",
                "-f", "mulaw" if self.ma == "G711U" else "alaw"])
@@ -237,7 +234,7 @@ class HikTalkSession:
         self.close()
 
     def _chuyen(self, ff: subprocess.Popen) -> None:
-        """Khung mã hoá từ ffmpeg → chương trình trợ giúp (4 byte độ dài + dữ liệu)."""
+        """Forward encoded frames from ffmpeg to the helper (4-byte length prefix + payload)."""
         du = b""
         try:
             while b := ff.stdout.read1(4096):
@@ -251,18 +248,18 @@ class HikTalkSession:
                 if khung:
                     self.tg._gui(b"".join(struct.pack(">I", len(k)) + k for k in khung))
         except (OSError, ValueError, TalkError) as exc:
-            # Issue #2: trước đây thoát LẶNG — không ai đọc ffmpeg, ống đầy, ``send_pcm`` kẹt ở stdin.write (cùng lớp
-            # với lỗi 8086 đã sửa ở 0.9.0). Ghi lỗi và tắt ffmpeg để ``send_pcm`` báo lỗi ngay.
+            # Issue #2: previously exited silently, leaving ffmpeg stdout unread until the pipe filled and
+            # ``send_pcm`` hung on stdin.write (same class as the port-8086 bug fixed in 0.9.0). Record and kill ffmpeg.
             self._loi = exc
             if ff.poll() is None:
                 ff.kill()
 
     def send_pcm(self, pcm: bytes) -> None:
-        """PCM16 LE mono ``tan_so`` Hz. Trả về khi tiếng sắp phát xong (như ``TalkSession``).
+        """Stream PCM16 LE mono at ``tan_so`` Hz. Returns when audio is nearly finished (like ``TalkSession``).
 
-        Camera rớt mạng giữa bài: chương trình trợ giúp báo «LOI …» (issue #2 — trước đây nó bỏ qua kết quả
-        ``NET_DVR_VoiceComSendData`` và loa «đang phát» 44 phút vào kết nối chết) → ném ``TalkError`` để
-        media_player tự nối lại / dừng."""
+        On mid-playback disconnect, the helper reports ``LOI ...`` (issue #2 — previously it ignored
+        ``NET_DVR_VoiceComSendData`` failures and appeared playing for 44 min into a dead socket), raising
+        ``TalkError`` so media_player can reconnect or stop."""
         if self._loi is not None:
             raise TalkError(f"HCNetSDK helper stopped taking audio ({self._loi})")
         if loi := self.tg.loi_giua_luot():
@@ -297,7 +294,7 @@ class HikTalkSession:
         if self._ff is None:
             return
         self._tat_ff()
-        # Phần tiếng chưa phát còn tối đa cỡ ``_DI_TRUOC`` + bộ đệm ffmpeg, cộng 0,5 s đệm cuối.
+        # Remaining unplayed audio is at most ~``_DI_TRUOC`` + ffmpeg buffer, plus 0.5 s tail padding.
         con = (self._t_dau or 0) + self._da_ghi - time.monotonic()
         self.hong = not self.tg.dong_kenh(max(0.0, con) + 5.0)
 
@@ -318,14 +315,14 @@ class _PhienHik:
 
 
 class MoPhienHik:
-    """Hàm mở phiên nói HCNetSDK cho ``Speaker``; giữ một chương trình trợ giúp đã đăng nhập
-    giữa các lượt. ``tan_so`` = tần số camera báo (mặc định 16 kHz như H6C trước lần đầu)."""
+    """HCNetSDK talk-session factory for ``Speaker``; reuses a logged-in helper across turns.
+    ``tan_so`` reflects the camera-reported sample rate (defaults to 16 kHz like H6C before first login)."""
 
     def __init__(self, host: str, username: str, password: str, *, sdk_dir: str,
                  ffmpeg: str = "ffmpeg", port: int = CONG_HIK) -> None:
         self.host, self.username, self.password = host, username, password
         self.sdk_dir, self.ffmpeg, self.port = sdk_dir, ffmpeg, port
-        self.tan_so = 16000                          # EZVIZ H6C báo AAC 16 kHz
+        self.tan_so = 16000                          # EZVIZ H6C reports 16 kHz AAC
         self._tg: TroGiup | None = None
         self._khoa = threading.Lock()
 
@@ -337,7 +334,7 @@ class MoPhienHik:
             self.close()
         if self._tg is None:
             self._tg = TroGiup(self.host, self.port, self.username, self.password, self.sdk_dir)
-            self.tan_so = self._tg.tan_so            # lần sau loa sinh tiếng đúng tần số này
+            self.tan_so = self._tg.tan_so            # future turns generate audio at this exact rate
         return self._tg
 
     def _mo_luot(self) -> HikTalkSession:
@@ -348,8 +345,8 @@ class MoPhienHik:
                 return HikTalkSession(tg, ffmpeg=self.ffmpeg).__enter__()
             except TalkError:
                 if moi or tg.p.poll() is None:
-                    raise                            # mới đăng nhập mà hỏng, hoặc camera từ chối
-            # Bản đang giữ đã chết (camera khởi động lại…) — đăng nhập lại một lần.
+                    raise                            # freshly logged in failed, or camera refused
+            # Cached helper died (e.g. camera rebooted) — re-login once.
             self.close()
             return HikTalkSession(self._tro_giup(), ffmpeg=self.ffmpeg).__enter__()
 
@@ -361,7 +358,7 @@ class MoPhienHik:
 
 def check_hik_talk(host: str, username: str, password: str, sdk_dir: str,
                    port: int = CONG_HIK) -> str:
-    """Đăng nhập + mở rồi đóng ngay kênh đàm thoại — KHÔNG phát gì. Trả mã âm thanh camera đòi."""
+    """Log in, open and immediately close the voice channel without playing audio. Returns camera's audio codec."""
     tg = TroGiup(host, port, username, password, sdk_dir)
     try:
         tg.mo_kenh()

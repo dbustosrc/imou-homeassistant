@@ -1,7 +1,7 @@
-"""Bộ đàm 16 kHz: go2rtc đẩy Opus của trình duyệt qua kênh ngược RTSP → HA giải mã → loa.
+"""16 kHz intercom: go2rtc forwards browser Opus via RTSP backchannel -> HA decodes -> speaker.
 
-Đo thật 29/09/2026 (go2rtc 1.9.14): nguồn RTSP khai rãnh ``a=sendonly`` ``opus/48000/2`` thì
-go2rtc chọn Opus với trình duyệt và chuyển nguyên từng gói RTP (379 gói PT 96) qua kênh xen TCP.
+Verified 2026-09-29 (go2rtc 1.9.14): an RTSP source advertising ``a=sendonly`` ``opus/48000/2``
+causes go2rtc to negotiate Opus with the browser and forward intact RTP packets (379 PT-96 packets) over TCP.
 """
 
 import asyncio
@@ -22,8 +22,8 @@ from .test_intercom import LoaGia, _muc, _nap
 
 
 def _goi_opus(hz: float, giay: float, db: float = -20.0) -> list[bytes]:
-    """Tiếng ``hz`` mã hoá Opus 48 kHz như trình duyệt gửi (khung 20 ms). Cần PyAV (HA có sẵn
-    cho ``stream``; môi trường test thiếu thì bỏ qua test ấy)."""
+    """Encode a ``hz`` tone as 48 kHz Opus (20 ms frames) like a browser. Requires PyAV (bundled in HA
+    for ``stream``; tests skip automatically if unavailable)."""
     av = pytest.importorskip("av")
     enc = av.CodecContext.create("libopus", "w")
     enc.sample_rate, enc.layout, enc.format, enc.bit_rate = 48000, "mono", "s16", 64000
@@ -45,7 +45,7 @@ def _rtp(tai: bytes, seq: int) -> bytes:
 
 
 def _cong_suat(pcm: bytes, hz: float, tan_so: int) -> float:
-    """Tỉ lệ năng lượng ở ``hz`` trên tổng (Goertzel) — gần 1 là tiếng đơn âm ``hz``."""
+    """Fraction of signal energy at ``hz`` (Goertzel) — near 1.0 for a pure ``hz`` sine tone."""
     x = struct.unpack(f"<{len(pcm) // 2}h", pcm[: len(pcm) // 2 * 2])
     k = 2 * math.cos(2 * math.pi * hz / tan_so)
     s1 = s2 = 0.0
@@ -56,7 +56,7 @@ def _cong_suat(pcm: bytes, hz: float, tan_so: int) -> float:
 
 
 def test_giai_ma_opus_giu_dai_tren_4_khz():
-    """Tiếng 6 kHz — đường A-law 8 kHz cũ cắt mất hẳn — còn nguyên sau khi giải ra 16 kHz."""
+    """A 6 kHz tone — cut off completely by the old 8 kHz A-law path — survives decoding to 16 kHz."""
     pytest.importorskip("av")
     gm = rtsp_intercom.GiaiMaOpus(16000)
     pcm = b"".join(gm(g) for g in _goi_opus(6000, 1.0))
@@ -98,7 +98,7 @@ async def may_chu(hass, socket_enabled):
     may = rtsp_intercom.MayChuBoDam(hass, port=0)
     with mock.patch.object(rtsp_intercom, "co_giai_ma_opus", return_value=True):
         assert await may.async_start()
-    # cổng 0: IPv4 và IPv6 mỗi bên một số cổng khác nhau — lấy đúng cổng IPv4
+    # port 0: IPv4 and IPv6 receive different ephemeral ports — pick the IPv4 socket explicitly
     cong = next(x for x in may._sv.sockets if x.family == socket.AF_INET).getsockname()[1]
     yield muc, f"rtsp://127.0.0.1:{cong}/{muc.entry_id}", cong
     await may.async_stop()
@@ -119,15 +119,15 @@ async def test_go2rtc_day_opus_qua_rtsp_loa_nhan_16_khz(hass, may_chu):
                             "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n", 3)
         assert "200 OK" in dau and "interleaved=0-1" in dau
         assert "200 OK" in (await _hoi(r, w, "PLAY", url, "Session: 1\r\n", 4))[0]
-        goi = _goi_opus(6000, 1.0) + _goi_opus(440, intercom.IM_GIAY + 0.5, db=-90)   # nói rồi im
+        goi = _goi_opus(6000, 1.0) + _goi_opus(440, intercom.IM_GIAY + 0.5, db=-90)   # speech then silence
         for i, g in enumerate(goi):
             p = _rtp(g, i)
             w.write(b"$\x00" + struct.pack(">H", len(p)) + p)
         await w.drain()
         assert "200 OK" in (await _hoi(r, w, "TEARDOWN", url, "Session: 1\r\n", 5))[0]
-        assert await r.read() == b""                              # máy chủ đóng sau khi phát xong
+        assert await r.read() == b""                              # server closes after playback finishes
         w.close()
-    assert len(loa.phien) == 1 and loa.tan_so == 16000             # loa Imou 8086: 16 kHz
+    assert len(loa.phien) == 1 and loa.tan_so == 16000             # Imou 8086 speaker: 16 kHz
     assert len(loa.phien[0]) >= 2 * 16000 * 0.9
     assert _cong_suat(loa.phien[0][6400:2 * 16000], 6000, 16000) > 0.8
 

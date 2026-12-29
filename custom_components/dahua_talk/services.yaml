@@ -8,6 +8,143 @@ get_intercom_source:
           domain: media_player
     ha_url:
       required: false
-      example: "http://192.168.1.10:8123"
+      selector:
+        text:
+
+abort_session:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: dahua_talk
+    inhibit_seconds:
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 3600
+    incident_id:
+      required: false
+      selector:
+        text:
+    reason:
+      required: false
+      selector:
+        text:
+
+release_inhibit:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: dahua_talk
+    reason:
+      required: false
+      selector:
+        text:
+
+restore_inhibit:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: dahua_talk
+    until_utc:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    incident_id:
+      required: false
+      selector:
+        text:
+    reason:
+      required: false
+      selector:
+        text:
+
+begin_audio_session:
+  name: Acquire audio session
+  description: Acquire a cancellable audio lease. The caller owns application policy.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: dahua_talk
+          domain: assist_satellite
+    session_id:
+      required: true
+      selector:
+        text:
+    correlation_id:
+      required: false
+      selector:
+        text:
+    expected_generation:
+      required: false
+      selector:
+        number:
+          min: 0
+          step: 1
+
+listen_and_respond:
+  name: Listen and respond once
+  description: Run one native Assist turn and return raw STT and intent output. No presence decisions, repeat loop, transcript formatting or storage.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: dahua_talk
+          domain: assist_satellite
+    session_id:
+      required: true
+      selector:
+        text:
+    expected_generation:
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 1
+    conversation_id:
+      required: false
+      selector:
+        text:
+    extra_system_prompt:
+      required: false
+      selector:
+        text:
+          multiline: true
+
+end_audio_session:
+  name: Release audio session
+  description: Release only the current caller's audio lease.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: dahua_talk
+          domain: assist_satellite
+    session_id:
+      required: true
+      selector:
+        text:
+    expected_generation:
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 1
+    reason:
+      required: false
+      default: completed
       selector:
         text:

@@ -1,6 +1,6 @@
-"""Giao thức nói Dahua 37777 — camera giả nói đúng trình tự khung byte.
+"""Dahua port 37777 talk protocol — fake camera speaking the exact binary frame sequence.
 
-Băm mật khẩu đã đo trên máy thật: bốn camera Imou nhận đăng nhập, loa phát được.
+Password hashing verified on real hardware: four Imou cameras accepted login and played audio.
 """
 
 import socket
@@ -13,7 +13,7 @@ import pytest
 
 from custom_components.dahua_talk import talk
 
-# Camera giả nghe trên 127.0.0.1 — bộ test HA chặn socket nên mở riêng cho tệp này.
+# Fake camera listens on 127.0.0.1 — HA test harness blocks sockets by default, so enable here.
 @pytest.fixture(autouse=True)
 def _mo_socket(socket_enabled):
     yield
@@ -23,7 +23,7 @@ class CameraGia:
     def __init__(self, phien=1002, ly_do=0):
         self.phien, self.ly_do = phien, ly_do
         self.ln = socket.create_server(("127.0.0.1", 0))
-        self.ln.settimeout(0.1)        # accept() không tự thức khi đóng từ luồng khác
+        self.ln.settimeout(0.1)        # accept() does not wake automatically when closed from another thread
         self.dung = threading.Event()
         self.cong = self.ln.getsockname()[1]
         self.chu, self.tieng, self.dang_nhap = [], [], 0
@@ -31,7 +31,7 @@ class CameraGia:
         self.luong[0].start()
 
     def dong(self):
-        """Bộ test HA đòi không còn luồng nào sống sau mỗi test."""
+        """HA test harness requires no lingering threads after each test."""
         self.dung.set()
         self.ln.close()
         for t in self.luong:

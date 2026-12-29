@@ -1,11 +1,11 @@
-"""Tự tải HCNetSDK (Hikvision Device Network SDK) cho EZVIZ — người dùng khỏi chép tay.
+"""Auto-download HCNetSDK (Hikvision Device Network SDK) for EZVIZ so users do not copy files manually.
 
-Trang tải của Hikvision chặn tải tự động (HTTP 403 cho mọi yêu cầu không qua trình duyệt, đo
-29/09/2026), nên gói ``lib`` được đặt ở repo RIÊNG ``TriTue2011/hcnetsdk-linux`` (phần Release) —
-tách khỏi repo tích hợp. Gói nào cũng ghim mã sha256: tải về lệch một byte là bỏ, không giải nén.
+Hikvision's download portal blocks automated downloads (HTTP 403 for non-browser requests, measured
+2026-09-29), so the ``lib`` bundle is hosted in a separate release repo ``TriTue2011/hcnetsdk-linux``
+outside the integration repo. Every package is pinned by sha256: a single mismatched byte aborts extraction.
 
-Chỉ tải khi thêm / cấu hình lại camera EZVIZ mà ``/config/hcnetsdk/lib`` chưa có SDK. Hỏng thì
-tích hợp đi đường cũ (kênh ngược RTSP) và ghi cảnh báo — không chặn việc thêm camera.
+Downloads only when adding/reconfiguring an EZVIZ camera and ``/config/hcnetsdk/lib`` is missing. On failure
+the integration falls back to RTSP backchannel with a warning — never blocking camera setup.
 """
 
 from __future__ import annotations
@@ -24,23 +24,23 @@ from .hik_talk import kien_truc, sdk_san_sang
 
 _LOGGER = logging.getLogger(__name__)
 
-#: Kiến trúc → (URL gói, sha256). Chỉ những máy có cả SDK lẫn bản trợ giúp ``hik/hik_noi-<kt>``.
+#: Architecture -> (package URL, sha256). Only machines with both SDK and ``hik/hik_noi-<arch>`` helper.
 GOI: dict[str, tuple[str, str]] = {
     "x86_64": ("https://github.com/TriTue2011/hcnetsdk-linux/releases/download/v6.1.9.4/"
                "hcnetsdk-linux-x86_64-V6.1.9.4.tar.gz",
                "a75e059f0a9aea5c7a0b52e63c513773799da3980c52e8dd29239b214df2881a"),
 }
-#: Gói thật ~10 MB; lớn hơn hẳn là tải nhầm thứ khác.
+#: Real package is ~10 MB; anything much larger is unexpected.
 _TOI_DA = 64 * 1024 * 1024
 
 
 class SdkTaiLoi(Exception):
-    """Không tải / không kiểm / không giải nén được gói SDK."""
+    """Raised when the SDK package cannot be downloaded, verified, or extracted."""
 
 
 def giai_nen(du_lieu: bytes, sha256: str, sdk_dir: Path) -> None:
-    """Kiểm sha256 rồi giải gói (thư mục ``lib/`` ở gốc) thành ``sdk_dir``. Giải vào thư mục tạm
-    cạnh đó rồi mới đổi tên — hỏng giữa chừng không để lại ``lib`` dở dang."""
+    """Verify sha256 and extract the package (top-level ``lib/`` folder) into ``sdk_dir``. Extracts into a
+    sibling temp directory before renaming so mid-extraction errors never leave a partial ``lib`` directory."""
     if hashlib.sha256(du_lieu).hexdigest() != sha256:
         raise SdkTaiLoi("sha256 mismatch — refusing to unpack")
     tam = sdk_dir.parent / ".tai"
@@ -64,7 +64,7 @@ def giai_nen(du_lieu: bytes, sha256: str, sdk_dir: Path) -> None:
 
 
 async def async_dam_bao_sdk(hass: HomeAssistant) -> bool:
-    """Có SDK dùng được chưa; chưa có mà máy này có gói thì tải về. True = nói qua SDK được."""
+    """Check if the SDK is ready; download it if missing and a package exists for this architecture. True = SDK usable."""
     sdk_dir = Path(hass.config.path(HIK_SDK_DIR))
     if sdk_san_sang(str(sdk_dir)):
         return True
@@ -78,8 +78,8 @@ async def async_dam_bao_sdk(hass: HomeAssistant) -> bool:
         async with async_get_clientsession(hass).get(url, timeout=120) as r:
             if r.status != 200:
                 raise SdkTaiLoi(f"HTTP {r.status}")
-            # Đọc TỪNG KHÚC tới hết: ``content.read(n)`` chỉ trả phần đang có trong bộ đệm (gặp thật
-            # 29/09/2026 trên HA OS: nhận thiếu gói → "sha256 mismatch").
+            # Read chunk-by-chunk until EOF: ``content.read(n)`` only returns currently buffered bytes
+            # (observed 2026-09-29 on HA OS: truncated download -> "sha256 mismatch").
             du_lieu = bytearray()
             async for khoi in r.content.iter_chunked(1 << 16):
                 du_lieu += khoi
@@ -90,7 +90,7 @@ async def async_dam_bao_sdk(hass: HomeAssistant) -> bool:
         _LOGGER.warning("HCNetSDK download from %s failed: %s — EZVIZ uses the RTSP backchannel",
                         url, exc)
         return False
-    except Exception as exc:  # noqa: BLE001 — lỗi mạng aiohttp: không được chặn việc thêm camera
+    except Exception as exc:  # noqa: BLE001 — aiohttp network error: must not block adding the camera
         _LOGGER.warning("HCNetSDK download from %s failed: %s", url, exc)
         return False
     _LOGGER.info("HCNetSDK downloaded to %s", sdk_dir)

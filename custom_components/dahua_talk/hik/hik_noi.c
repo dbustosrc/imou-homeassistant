@@ -1,30 +1,28 @@
 /*
- * hik_noi — nói ra loa camera Hikvision / EZVIZ qua HCNetSDK (cổng thiết bị 8000).
+ * hik_noi — speak to Hikvision / EZVIZ camera speakers via HCNetSDK (device port 8000).
  *
- * Vì sao có chương trình C này: container Home Assistant (cả HA OS) chạy Alpine (musl), không nạp
- * được HCNetSDK (dựng cho glibc). Chương trình này dựng với glibc và được chạy qua trình nạp
- * glibc mang theo:  ld-linux-x86-64.so.2 --library-path <glibc>:<sdk> hik_noi IP CỔNG TÀI_KHOẢN
- * Mã nguồn đi kèm để ai cũng dựng lại được:  gcc -O2 -o hik_noi hik_noi.c -ldl
+ * Why this C helper exists: Home Assistant containers (including HA OS) run Alpine (musl) and cannot
+ * load HCNetSDK (built for glibc). This binary links against glibc and runs via the bundled glibc
+ * loader:  ld-linux-x86-64.so.2 --library-path <glibc>:<sdk> hik_noi IP PORT USERNAME
+ * Source included for reproducible rebuilds:  gcc -O2 -o hik_noi hik_noi.c -ldl
  *
- * Giao thức với tích hợp:
- *   env HIK_LIB = thư mục lib của HCNetSDK, HIK_MK = mật khẩu (mã xác minh EZVIZ),
- *       HIK_NGHI = ngồi yên (kênh đóng) ngần này giây thì đăng xuất và thoát (mặc định 60)
- *   kênh báo (fd trong HIK_BAO_FD, mặc định 3), mỗi dòng một tin:
- *       "SAN <mã> <tần_số>" đăng nhập xong  |  "OK" kênh đã mở  |  "DONG" kênh đã đóng
- *       "LOI <thông điệp>" hỏng (sau LOI lúc đăng nhập thì chương trình thoát; LOI GIỮA LƯỢT — gửi tiếng hỏng
- *       hay SDK báo EXCEPTION_AUDIOEXCHANGE — thì kênh đã đóng, vẫn giữ đăng nhập cho lượt sau)
- *   stdin: mỗi mục = 4 byte độ dài (big-endian) + dữ liệu
- *       0xFFFFFFFF = mở kênh đàm thoại; n > 0 = một khung tiếng; 0 = phát nốt rồi đóng kênh
- *       hết stdin = đóng kênh (nếu đang mở), đăng xuất, thoát
- *   Mã: AAC (khung ADTS 1024 mẫu) hoặc G711U / G711A (khung 160 byte = 20 ms ở 8 kHz)
+ * Protocol with the integration:
+ *   env HIK_LIB = HCNetSDK lib directory, HIK_MK = password (EZVIZ verification code),
+ *       HIK_NGHI = idle seconds (channel closed) before logging out and exiting (default 60)
+ *   status pipe (fd in HIK_BAO_FD, default 3), one message per line:
+ *       "SAN <codec> <rate>" logged in  |  "OK" channel open  |  "DONG" channel closed
+ *       "LOI <message>" error (exits after login LOI; on mid-turn LOI — send failure or
+ *       EXCEPTION_AUDIOEXCHANGE — the channel is closed while keeping login for the next turn)
+ *   stdin: each message = 4-byte big-endian length + payload
+ *       0xFFFFFFFF = open voice channel; n > 0 = one audio frame; 0 = drain buffer and close channel
+ *       stdin EOF = close channel (if open), logout, exit
+ *   Codecs: AAC (1024-sample ADTS frame) or G711U / G711A (160-byte frame = 20 ms at 8 kHz)
  *
- * Vì sao giữ đăng nhập giữa các lượt nói: đo 29/09/2026 trên H6C, đăng nhập 0,6–1,3 s và đăng
- * xuất 0,5 s, còn mở kênh chỉ 0,02–0,27 s. Mỗi lượt bộ đàm mà đăng nhập lại thì tiếng dồn hàng
- * đợi suốt lúc ấy và cả câu phát trễ theo — chủ máy nghe "chậm hơn Imou".
+ * Why keep login across turns: measured 2026-09-29 on H6C, login takes 0.6-1.3 s and logout 0.5 s,
+ * while opening a channel takes 0.02-0.27 s. Re-logging per turn queues intercom audio and adds lag.
  *
- * Đo thật 28/09/2026, EZVIZ H6C: đăng nhập cổng 8000 được, camera báo AAC 16 kHz, gửi khung
- * ADTS mỗi 64 ms thì loa phát (chủ máy nghe xác nhận). SDK tự in rác ra stdout — nên kênh báo
- * là fd 3 riêng.
+ * Verified 2026-09-28 on EZVIZ H6C: port 8000 login works, camera reports 16 kHz AAC, sending ADTS
+ * frames every 64 ms plays cleanly. SDK prints noise to stdout, so status uses dedicated fd 3.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -61,10 +59,11 @@ typedef void (*cb_ngoai_le)(unsigned, int, int, void *);
 typedef int (*f_exc)(unsigned, void *, cb_ngoai_le, void *);
 
 static FILE *bao;
-/* Issue #2 (30/09/2026): camera rớt mạng giữa bài mà chương trình vẫn gửi tiếp 44 phút — không xem kết quả
- * NET_DVR_VoiceComSendData, không nghe ngoại lệ đàm thoại. SDK gọi hàm này từ luồng riêng; vòng chính đọc cờ. */
+/* Issue #2 (2026-09-30): camera disconnected mid-track while the helper kept sending for 44 min
+ * without checking NET_DVR_VoiceComSendData or listening for voice exceptions. SDK invokes this
+ * callback from its own thread; the main loop checks the flag. */
 #define EXCEPTION_AUDIOEXCHANGE 0x8001
-static volatile int kenh_hong = -1;                        /* lHandle kênh đàm thoại SDK báo hỏng */
+static volatile int kenh_hong = -1;                        /* voice lHandle flagged failed by SDK */
 
 static void ngoai_le(unsigned loai, int uid, int h, void *u) {
     (void)uid; (void)u;
@@ -72,7 +71,7 @@ static void ngoai_le(unsigned loai, int uid, int h, void *u) {
 }
 
 static void bo_mic(int h, char *b, unsigned n, unsigned char f, void *u) {
-    (void)h; (void)b; (void)n; (void)f; (void)u;           /* bỏ tiếng mic camera gửi về */
+    (void)h; (void)b; (void)n; (void)f; (void)u;           /* discard camera mic audio callback */
 }
 
 static int doc_du(unsigned char *buf, size_t n) {
@@ -99,7 +98,7 @@ static void ngu(double giay) {
 #define SYM(kieu, ten) kieu ten = (kieu)dlsym(sdk, #ten); if (!ten) { fprintf(bao, "LOI thiếu hàm " #ten "\n"); return 2; }
 
 int main(int argc, char **argv) {
-    const char *fd_bao = getenv("HIK_BAO_FD");            /* số fd kênh báo, mặc định 3 */
+    const char *fd_bao = getenv("HIK_BAO_FD");            /* status pipe fd, defaults to 3 */
     bao = fdopen(fd_bao ? atoi(fd_bao) : 3, "w");
     if (!bao) return 9;
     setvbuf(bao, NULL, _IOLBF, 0);
@@ -119,7 +118,7 @@ int main(int argc, char **argv) {
     SYM(f_login, NET_DVR_Login_V40) SYM(f_err, NET_DVR_GetLastError) SYM(f_comp, NET_DVR_GetCurrentAudioCompress)
     SYM(f_start, NET_DVR_StartVoiceCom_MR_V30) SYM(f_send, NET_DVR_VoiceComSendData)
     SYM(f_id, NET_DVR_StopVoiceCom) SYM(f_id, NET_DVR_Logout) SYM(f_int, NET_DVR_Cleanup)
-    f_exc dat_ngoai_le = (f_exc)dlsym(sdk, "NET_DVR_SetExceptionCallBack_V30");   /* không có thì chỉ dựa kết quả gửi */
+    f_exc dat_ngoai_le = (f_exc)dlsym(sdk, "NET_DVR_SetExceptionCallBack_V30");   /* optional; falls back to send result */
 
     SdkPath p; memset(&p, 0, sizeof p); snprintf(p.sPath, sizeof p.sPath, "%s/", lib);
     NET_DVR_SetSDKInitCfg(2, &p);
@@ -156,21 +155,21 @@ int main(int argc, char **argv) {
     int h = -1;
     double t0 = -1, da_phat = 0;
     for (;;) {
-        if (h < 0) {                                       /* kênh đóng: chờ lệnh, quá lâu thì thôi */
+        if (h < 0) {                                       /* channel closed: wait for command or exit on idle timeout */
             struct pollfd pf = { 0, POLLIN, 0 };
             if (poll(&pf, 1, nghi_ms) <= 0) break;
         }
         unsigned char dau[4];
         if (!doc_du(dau, 4)) break;
         uint32_t n = ((uint32_t)dau[0] << 24) | ((uint32_t)dau[1] << 16) | ((uint32_t)dau[2] << 8) | dau[3];
-        if (n == 0xFFFFFFFFu) {                            /* mở kênh */
+        if (n == 0xFFFFFFFFu) {                            /* open channel */
             if (h < 0) { kenh_hong = -1; h = NET_DVR_StartVoiceCom_MR_V30(uid, 1, bo_mic, NULL); }
             if (h < 0) fprintf(bao, "LOI camera không mở kênh đàm thoại (mã %u)\n", NET_DVR_GetLastError());
             else fprintf(bao, "OK\n");
             t0 = -1; da_phat = 0;
             continue;
         }
-        if (n == 0) {                                      /* phát nốt phần đệm rồi đóng kênh */
+        if (n == 0) {                                      /* drain buffered audio and close channel */
             if (h >= 0) {
                 if (t0 >= 0) ngu(t0 + da_phat - bay_gio() + 0.5);
                 NET_DVR_StopVoiceCom(h);
@@ -180,7 +179,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (n > sizeof khung || !doc_du(khung, n)) break;
-        if (h < 0) continue;                               /* khung lạc khi kênh đóng: bỏ */
+        if (h < 0) continue;                               /* drop stray frame while channel is closed */
         if (t0 < 0) t0 = bay_gio();
         ngu(t0 + da_phat - bay_gio());
         int gui_duoc = NET_DVR_VoiceComSendData(h, (char *)khung, n);
@@ -188,7 +187,7 @@ int main(int argc, char **argv) {
             if (!gui_duoc) fprintf(bao, "LOI gửi tiếng hỏng (mã %u)\n", NET_DVR_GetLastError());
             else fprintf(bao, "LOI camera rớt kênh đàm thoại (ngoại lệ 0x%x)\n", EXCEPTION_AUDIOEXCHANGE);
             NET_DVR_StopVoiceCom(h);
-            h = -1;                                        /* khung còn lại của lượt này bị bỏ; vẫn giữ đăng nhập */
+            h = -1;                                        /* drop remaining frames of this turn; keep login */
             continue;
         }
         da_phat += aac ? 1024.0 / tan_so : n / 8000.0;

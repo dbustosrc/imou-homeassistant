@@ -41,6 +41,7 @@
           "host": "IP camera",
           "port": "Cổng nói",
           "rtsp_path": "Đường dẫn luồng RTSP",
+          "rtsp_profile": "Hồ sơ âm thanh RTSP",
           "username": "Tài khoản",
           "password": "Mật khẩu",
           "mic_url": "URL tiếng mic (không bắt buộc)"
@@ -53,6 +54,7 @@
           "host": "IP camera",
           "port": "Cổng nói",
           "rtsp_path": "Đường dẫn luồng RTSP",
+          "rtsp_profile": "Hồ sơ âm thanh RTSP",
           "username": "Tài khoản",
           "mic_url": "URL tiếng mic (không bắt buộc)",
           "password": "Mật khẩu / mã xác minh (trống = giữ cũ)",
@@ -64,7 +66,8 @@
       "invalid_auth": "Camera từ chối đăng nhập (sai vài lần là camera khoá phiên — kiểm kỹ trước khi thử lại).",
       "cannot_connect": "Không nối được cổng nói của camera.",
       "invalid_mic_url": "URL mic phải bắt đầu bằng rtsp://, http:// hoặc https://",
-      "no_backchannel": "Luồng RTSP không có kênh tiếng ngược. EZVIZ / Hikvision: chép thư mục lib của \"Device Network SDK (Linux 64-bit)\" (tải ở trang Hikvision) vào /config/hcnetsdk/lib — loa sẽ nói qua SDK cổng 8000."
+      "no_backchannel": "Luồng RTSP không có kênh tiếng ngược. EZVIZ / Hikvision: chép thư mục lib của \"Device Network SDK (Linux 64-bit)\" (tải ở trang Hikvision) vào /config/hcnetsdk/lib — loa sẽ nói qua SDK cổng 8000.",
+      "reolink_sdk_missing": "Hãy cấu hình tích hợp Reolink chính thức trước khi chọn hồ sơ Baichuan kết hợp."
     },
     "abort": {
       "already_configured": "Camera này đã được thêm.",
@@ -94,6 +97,12 @@
       },
       "wake_sound": {
         "name": "Tiếng ting khi gọi"
+      },
+      "on_demand_mode": {
+        "name": "Nghe mic theo phiên"
+      },
+      "auto_resume_playback": {
+        "name": "Tự nối lại khi rớt kênh"
       }
     },
     "media_player": {
@@ -124,6 +133,30 @@
           "description": "Bỏ trống nếu go2rtc chạy chung mạng với HA (add-on go2rtc). go2rtc ở máy/VM khác hoặc trong Frigate: điền địa chỉ LAN của HA, vd http://192.168.1.10:8123."
         }
       }
+    },
+    "abort_session": {
+      "name": "Hủy phiên đang hoạt động",
+      "description": "Dừng ngay loa, thông báo, TTS và thu mic; có thể chặn các phiên tự động trong một khoảng thời gian giới hạn."
+    },
+    "release_inhibit": {
+      "name": "Bỏ chặn phiên tự động",
+      "description": "Xóa khoảng chặn do người dùng tiếp quản để các phiên tự động có thể chạy lại."
+    },
+    "restore_inhibit": {
+      "name": "Khôi phục thời hạn chặn phiên",
+      "description": "Khôi phục thời hạn UTC đã lưu sau khi Home Assistant khởi động hoặc tích hợp được tải lại."
+    },
+    "begin_audio_session": {
+      "name": "Mở phiên âm thanh",
+      "description": "Nhận quyền sử dụng phiên âm thanh kỹ thuật có thể hủy."
+    },
+    "listen_and_respond": {
+      "name": "Nghe và trả lời một lượt",
+      "description": "Chạy một lượt Assist gốc và trả về kết quả STT cùng ý định chưa xử lý."
+    },
+    "end_audio_session": {
+      "name": "Kết thúc phiên âm thanh",
+      "description": "Chỉ giải phóng phiên âm thanh của bên gọi hiện tại."
     }
   }
 }

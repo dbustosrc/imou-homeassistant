@@ -1,4 +1,4 @@
-"""Tự tải HCNetSDK cho EZVIZ: kiểm sha256, chỉ giải thư mục ``lib/``, hỏng thì đi đường RTSP."""
+"""Auto-download HCNetSDK for EZVIZ: verify sha256, unpack only ``lib/``, fall back to RTSP on error."""
 
 import hashlib
 import os
@@ -33,7 +33,7 @@ def _sha(b: bytes) -> str:
 def test_giai_nen_dung_goi(tmp_path):
     dich = tmp_path / "hcnetsdk" / "lib"
     dich.mkdir(parents=True)
-    (dich / "cu.so").write_bytes(b"cu")                  # lib dở dang cũ bị thay hẳn
+    (dich / "cu.so").write_bytes(b"cu")                  # stale partial lib gets replaced completely
     sdk_tai.giai_nen(GOI_DUNG, _sha(GOI_DUNG), dich)
     assert (dich / "libhcnetsdk.so").read_bytes() == b"so"
     assert (dich / "HCNetSDKCom" / "libHCVoiceTalk.so").is_file()
@@ -62,7 +62,7 @@ async def test_tai_khi_chua_co_roi_bao_san_sang(hass, aioclient_mock, tmp_path):
             mock.patch.object(sdk_tai, "sdk_san_sang", side_effect=lambda d: (Path(d) / "libhcnetsdk.so").is_file()):
         assert await sdk_tai.async_dam_bao_sdk(hass) is True
         assert (tmp_path / HIK_SDK_DIR / "libhcnetsdk.so").is_file()
-        assert await sdk_tai.async_dam_bao_sdk(hass) is True          # có rồi thì không tải lại
+        assert await sdk_tai.async_dam_bao_sdk(hass) is True          # already installed: do not re-download
     assert aioclient_mock.call_count == 1
 
 
@@ -80,7 +80,7 @@ async def test_may_khong_co_goi_hoac_tai_hong_thi_di_duong_rtsp(hass, aioclient_
 
 
 class _LuongTungKhuc:
-    """Như aiohttp thật: ``read(n)`` chỉ trả phần đang có trong bộ đệm, không chờ tải hết."""
+    """Like real aiohttp: ``read(n)`` returns only currently buffered bytes instead of waiting for EOF."""
 
     def __init__(self, du_lieu: bytes, khuc: int = 1000):
         self._khuc = [du_lieu[i:i + khuc] for i in range(0, len(du_lieu), khuc)]
@@ -94,7 +94,7 @@ class _LuongTungKhuc:
 
 
 async def test_goi_ve_nhieu_khuc_van_du(hass, tmp_path):
-    goi = _goi({"lib/libhcnetsdk.so": os.urandom(20000)})           # không nén được: nhiều khúc
+    goi = _goi({"lib/libhcnetsdk.so": os.urandom(20000)})           # incompressible: spans multiple chunks
     phan_hoi = mock.MagicMock(status=200, content=_LuongTungKhuc(goi))
     phien = mock.MagicMock()
     phien.get.return_value.__aenter__ = mock.AsyncMock(return_value=phan_hoi)

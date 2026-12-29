@@ -14,11 +14,19 @@ jobs:
   test:
     name: Test on Home Assistant (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # 3.13 → the last HA release for 3.13 (older installs); 3.14 → current HA.
-        python: ["3.13", "3.14"]
+        # Reproducible harness releases: HA 2025.9.3 and HA 2026.10.4.
+        # Current deployed HA is also checked separately with its native modules.
+        include:
+          - python: "3.13"
+            harness: "0.13.280"
+            dns: "pycares==4.11.0"
+          - python: "3.14"
+            harness: "0.13.375"
+            dns: ""
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -30,7 +38,10 @@ jobs:
 
       - name: Install Home Assistant test harness
         run: |
-          python -m pip install pytest-homeassistant-custom-component
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          # Older HA pins aiodns with no upper bound on its incompatible pycares API.
+          python -m pip install pytest-homeassistant-custom-component==${{ matrix.harness }} ruff ${{ matrix.dns }}
           # Assist pipeline, conversation, TTS and ffmpeg need these at import time.
           # Install the EXACT versions this Home Assistant pins in each component's
           # manifest — the latest releases can drift (a newer hassil broke imports).
@@ -38,14 +49,17 @@ jobs:
           import json, os, homeassistant
           base = os.path.join(os.path.dirname(homeassistant.__file__), "components")
           reqs = []
-          for comp in ("assist_pipeline", "conversation", "ffmpeg", "tts"):
+          for comp in ("assist_pipeline", "conversation", "ffmpeg", "tts", "reolink"):
               reqs += json.load(open(os.path.join(base, comp, "manifest.json"))).get("requirements", [])
           print(" ".join(sorted(set(reqs))))
           PY
           )
 
       - name: Run tests
-        run: python -m pytest -q
+        run: python -m pytest -q --timeout=60
+
+      - name: Validate Python names and imports
+        run: ruff check custom_components/dahua_talk --select F821,F822,F823,F401,F811,F841
 
       - name: Validate JSON files
         run: |

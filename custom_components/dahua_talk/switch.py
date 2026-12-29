@@ -1,4 +1,4 @@
-"""Công tắc tắt mic (vệ tinh thôi nghe; loa, thông báo vẫn chạy) và tiếng "ting" khi gọi."""
+"""Switches for muting the mic (satellite stops listening; speaker/announcements still work) and the wake chime."""
 
 from __future__ import annotations
 
@@ -16,7 +16,12 @@ from .entity import DahuaTalkEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: DahuaTalkConfigEntry,
                             async_add_entities: AddConfigEntryEntitiesCallback) -> None:
-    async_add_entities([DahuaTalkMuteSwitch(entry), DahuaTalkTingSwitch(entry)])
+    async_add_entities([
+        DahuaTalkMuteSwitch(entry),
+        DahuaTalkTingSwitch(entry),
+        DahuaTalkOnDemandSwitch(entry),
+        DahuaTalkAutoResumeSwitch(entry),
+    ])
 
 
 class DahuaTalkMuteSwitch(DahuaTalkEntity, SwitchEntity, RestoreEntity):
@@ -45,8 +50,8 @@ class DahuaTalkMuteSwitch(DahuaTalkEntity, SwitchEntity, RestoreEntity):
 
 
 class DahuaTalkTingSwitch(DahuaTalkEntity, SwitchEntity, RestoreEntity):
-    """Bắt được từ gọi thì loa camera kêu "ting". Mặc định BẬT: không có tiếng báo thì
-    người gọi không biết camera đã nghe hay chưa (camera không có đèn báo như loa thông minh)."""
+    """Play a chime on the camera speaker when wake word is detected. Defaults to ON: without audio feedback
+    users cannot tell whether the camera heard them (cameras lack status LEDs like smart speakers)."""
 
     _attr_translation_key = "wake_sound"
 
@@ -69,4 +74,61 @@ class DahuaTalkTingSwitch(DahuaTalkEntity, SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._entry.runtime_data.ting = False
+        self.async_write_ha_state()
+
+
+class DahuaTalkOnDemandSwitch(DahuaTalkEntity, SwitchEntity, RestoreEntity):
+    """Keep microphone FFmpeg closed while idle; capture only during explicit sessions."""
+
+    _attr_translation_key = "on_demand_mode"
+
+    def __init__(self, entry: DahuaTalkConfigEntry) -> None:
+        super().__init__(entry)
+        self._attr_unique_id = f"{entry.entry_id}-on_demand_mode"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        previous = await self.async_get_last_state()
+        restored_on = previous is not None and previous.state == STATE_ON
+        self._entry.runtime_data.set_on_demand_mode(restored_on, from_restore=restored_on)
+
+    @property
+    def is_on(self) -> bool:
+        return self._entry.runtime_data.on_demand_mode
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self._entry.runtime_data.set_on_demand_mode(True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self._entry.runtime_data.set_on_demand_mode(False)
+        self.async_write_ha_state()
+
+
+class DahuaTalkAutoResumeSwitch(DahuaTalkEntity, SwitchEntity, RestoreEntity):
+    """Auto-resume background playback if the camera drops the talk channel."""
+
+    _attr_translation_key = "auto_resume_playback"
+
+    def __init__(self, entry: DahuaTalkConfigEntry) -> None:
+        super().__init__(entry)
+        self._attr_unique_id = f"{entry.entry_id}-auto_resume_playback"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        previous = await self.async_get_last_state()
+        self._entry.runtime_data.auto_resume_playback = (
+            previous is None or previous.state != "off"
+        )
+
+    @property
+    def is_on(self) -> bool:
+        return self._entry.runtime_data.auto_resume_playback
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self._entry.runtime_data.auto_resume_playback = True
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self._entry.runtime_data.auto_resume_playback = False
         self.async_write_ha_state()

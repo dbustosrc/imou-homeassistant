@@ -1,8 +1,8 @@
-"""Ô chọn pipeline Assist và độ nhạy "nói xong" cho vệ tinh camera."""
+"""Assist pipeline and end-of-speech sensitivity selectors for the camera satellite."""
 
 from __future__ import annotations
 
-from homeassistant.components.assist_pipeline import AssistPipelineSelect, VadSensitivitySelect
+from homeassistant.components.assist_pipeline.select import AssistPipelineSelect, VadSensitivitySelect
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 

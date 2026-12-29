@@ -1,7 +1,7 @@
-"""Loa camera Imou qua cổng 8086 (AAC 16 kHz) — camera giả, và đổi tần số ở loa.
+"""Imou camera speaker over port 8086 (16 kHz AAC) — fake camera and speaker resampling.
 
-Đo thật 28/09/2026 trên bốn camera Imou: bắt tay 200 OK trong 0,03 s; nghe so sánh cùng câu,
-16 kHz qua 8086 rõ hơn 8 kHz qua 37777.
+Verified 2026-09-28 on four Imou cameras: 200 OK handshake in 0.03 s; listening comparison confirmed
+16 kHz over 8086 is clearer than 8 kHz over 37777.
 """
 
 import math
@@ -19,14 +19,14 @@ from custom_components.dahua_talk.speaker import doi_tan_so
 from custom_components.dahua_talk.talk import TalkError
 
 
-# Camera giả nghe trên 127.0.0.1 — bộ test HA chặn socket nên mở riêng cho tệp này.
+# Fake camera listens on 127.0.0.1 — HA test harness blocks sockets by default, so enable here.
 @pytest.fixture(autouse=True)
 def _mo_socket(socket_enabled):
     yield
 
 
 class Camera8086Gia:
-    """Máy chủ 8086 giả: 200 cho mọi PLAY (hay 401 kèm realm lần đầu), gom khung tiếng."""
+    """Fake port-8086 server: replies 200 to PLAY (or 401 with realm once) and collects audio frames."""
 
     def __init__(self, doi_realm: bool = False) -> None:
         self.doi_realm = doi_realm
@@ -73,13 +73,13 @@ def test_phien_8086_bat_tay_va_gui_aac_16k_dung_nhip():
     t0 = time.monotonic()
     with http_talk.HttpTalkSession("127.0.0.1", "admin", "mk", port=cam.cong) as s:
         assert s.tan_so == 16000
-        s.send_pcm(b"\x10\x00" * 16000)                            # 1 giây
+        s.send_pcm(b"\x10\x00" * 16000)                            # 1 second
         tra_ve = time.monotonic() - t0
-    cam.luong.join(2)                      # bộ test HA đòi không còn luồng nào sót lại
-    assert tra_ve >= 0.8                   # send_pcm trả về gần lúc tiếng dứt (mốc chặn mic ting)
+    cam.luong.join(2)                      # HA test harness requires no lingering threads
+    assert tra_ve >= 0.8                   # send_pcm returns near audio end (chime mic-mask reference)
     assert [y.split("trackID=")[1].split("&")[0] for y in cam.yeu_cau] == ["31", "6", "64"]
     assert "talktype=talk" in cam.yeu_cau[2] and 'Username="admin"' in cam.yeu_cau[0]
-    assert 14 <= len(cam.khung) <= 20                              # ~1 giây / 64 ms mỗi khung
+    assert 14 <= len(cam.khung) <= 20                              # ~1 s / 64 ms per frame
     k0 = cam.khung[0]
     assert k0[:2] == b"$\x0a" and k0[6:10] == b"DHAV" and k0[0x1E:0x22] == b"\x83\x01\x1a\x04"
     assert k0[6 + 0x17] == sum(k0[6:6 + 0x17]) & 0xFF
@@ -94,7 +94,7 @@ def test_camera_doi_realm_thi_bam_lai_mot_lan():
         k._mo()
     k.s.close()
     cam.luong.join(2)
-    assert len(cam.yeu_cau) == 4                                    # 31 (401) → 31 → 6 → 64
+    assert len(cam.yeu_cau) == 4                                    # 31 (401) -> 31 -> 6 -> 64
     so = [x.split('PasswordDigest="')[1].split('"')[0] for x in cam.yeu_cau[:2]]
     assert so[0] != so[1]
 
@@ -121,7 +121,7 @@ def test_camera_khong_mo_8086_thi_lui_37777_va_nho():
         assert mo.tan_so == 16000
         with mo() as s:
             assert s.tan_so == 8000
-        assert mo.tan_so == 8000                                    # lần sau sinh tiếng 8 kHz luôn
+        assert mo.tan_so == 8000                                    # subsequent turns generate 8 kHz directly
         with mo():
             pass
     assert thu.call_count == 1 and goi == [37777, 37777]
@@ -146,18 +146,18 @@ def test_doi_tan_so_8k_16k():
     assert len(pcm16) == 2 * len(pcm8)
     lai = doi_tan_so(pcm16, 16000, 8000)
     a, b = struct.unpack(f"<{n}h", pcm8), struct.unpack(f"<{n}h", lai)
-    assert max(abs(x - y) for x, y in zip(a, b)) <= 2               # đi rồi về gần như nguyên vẹn
+    assert max(abs(x - y) for x, y in zip(a, b)) <= 2               # round-trip preserves waveform closely
     assert doi_tan_so(pcm8, 8000, 8000) is pcm8
 
 
 def test_cat_adts_giu_phan_do():
-    k = bytes([0xFF, 0xF1, 0x50, 0x80, 0x01, 0x5F, 0xFC]) + b"x" * 3   # khung dài 10
+    k = bytes([0xFF, 0xF1, 0x50, 0x80, 0x01, 0x5F, 0xFC]) + b"x" * 3   # 10-byte frame
     ra, con = http_talk.cat_adts(k + k + k[:4])
     assert ra == [k, k] and con == k[:4]
 
 
 class Camera8086DongGiuaChung(Camera8086Gia):
-    """Nhận vài khung tiếng rồi ĐÓNG kết nối (RST) — như camera tự cắt kênh nói giữa bài."""
+    """Receives a few audio frames then RSTs the socket — simulates a camera dropping mid-track."""
 
     def _nghe(self):
         c, _ = self.ln.accept()
@@ -182,15 +182,15 @@ class Camera8086DongGiuaChung(Camera8086Gia):
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="cần ffmpeg")
 def test_camera_cat_ket_noi_giua_bai_thi_bao_loi_khong_ket():
-    """Chủ máy 30/09/2026: "phát âm thanh … được 1 tẹo thì đơ, không stop được" — loa kẹt «playing» 3 giờ. Bản
-    cũ: luồng gửi thoát LẶNG khi camera cắt, không ai đọc ffmpeg, ống đầy, ``send_pcm`` kẹt mãi ở stdin.write."""
+    """Reported 2026-09-30: playback froze shortly after starting and Stop hung for 3 h. Old code let
+    the sender thread exit silently, filling the ffmpeg pipe and stalling ``send_pcm`` on stdin.write."""
     cam = Camera8086DongGiuaChung()
     loi: list[BaseException] = []
 
     def phat():
         try:
             with http_talk.HttpTalkSession("127.0.0.1", "admin", "mk", port=cam.cong) as s:
-                for _ in range(20):                                  # 20 giây tiếng, từng giây một
+                for _ in range(20):                                  # 20 seconds of audio, 1 s at a time
                     s.send_pcm(b"\x10\x00" * 16000)
         except TalkError as exc:
             loi.append(exc)
@@ -206,11 +206,11 @@ def test_camera_cat_ket_noi_giua_bai_thi_bao_loi_khong_ket():
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="cần ffmpeg")
 def test_giu_phien_gui_lai_play_dinh_ky():
-    """Đo 30/09/2026: Imou cắt kênh nói 8086 sau 71–115 s; gửi lại PLAY mỗi 30 s thì 200 s vẫn chạy."""
+    """Measured 2026-09-30: Imou drops port 8086 after 71-115 s; re-sending PLAY every 30 s kept 200 s alive."""
     cam = Camera8086Gia()
     with mock.patch.object(http_talk, "GIU_PHIEN_GIAY", 0.3):
         with http_talk.HttpTalkSession("127.0.0.1", "admin", "mk", port=cam.cong) as s:
-            s.send_pcm(b"\x10\x00" * 16000)                            # 1 giây
+            s.send_pcm(b"\x10\x00" * 16000)                            # 1 second
     cam.luong.join(2)
     giu = [y for y in cam.yeu_cau[3:] if "trackID=64" in y and "talktype=talk" in y]
     assert len(giu) >= 2, cam.yeu_cau

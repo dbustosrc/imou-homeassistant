@@ -1,7 +1,7 @@
-"""Loa camera: nguồn sống (bộ đàm) không được tích trễ.
+"""Camera speaker: live sources (intercom) must not accumulate lag.
 
-Đo 29/09/2026 trên H6C: chờ mở kênh tới 1,25 s (camera vừa đóng kênh chưa nhả) + 0,3 s đệm đầu
-câu; phát hết hàng đợi đúng nhịp thì cả lượt nói trễ theo — chủ máy: "bị trễ so với thực tế".
+Measured 2026-09-29 on H6C: channel-open wait up to 1.25 s (while camera releases previous session) +
+0.3 s pre-speech buffer caused the entire utterance to lag when played strictly in real time.
 """
 
 import math
@@ -13,8 +13,8 @@ import time
 from custom_components.dahua_talk import speaker
 
 TS = 16000
-KHUC = 0.02                                    # go2rtc / Opus: khúc 20 ms
-CAU_2 = 2000                                   # biên độ câu 2 (câu 1: 8000)
+KHUC = 0.02                                    # go2rtc / Opus: 20 ms chunks
+CAU_2 = 2000                                   # amplitude of phrase 2 (phrase 1: 8000)
 
 
 def _song(giay: float, bien: int = 8000) -> list[bytes]:
@@ -28,7 +28,7 @@ def _im(giay: float) -> list[bytes]:
 
 
 class _Phien:
-    """Phiên giả: mở kênh mất ``cho_mo`` giây, ``send_pcm`` phát đúng nhịp thời gian thực."""
+    """Fake session: takes ``cho_mo`` s to open and paces ``send_pcm`` in real time."""
 
     def __init__(self, cho_mo: float) -> None:
         self.cho_mo, self.tan_so, self.gui = cho_mo, TS, []
@@ -46,13 +46,13 @@ class _Phien:
 
 
 def _chay(song: bool) -> tuple[_Phien, float]:
-    """Đệm 0,3 s im trước câu; câu 1 (0,5 s) → lặng 1 s → câu 2 (0,5 s); kênh mở chậm 1 s.
-    Trả phiên và độ trễ lúc tiếng câu 2 bắt đầu ra loa."""
+    """0.3 s pre-speech silence -> phrase 1 (0.5 s) -> 1 s silence -> phrase 2 (0.5 s); 1 s open delay.
+    Returns the session and the latency when phrase 2 starts playing."""
     phien = _Phien(1.0)
     loa = speaker.Speaker(None, lambda: phien)
     hang: queue.Queue = queue.Queue()
     t0 = time.monotonic()
-    for i, k in enumerate(_im(0.3)):          # đệm đầu câu: tới trước lúc mở phiên
+    for i, k in enumerate(_im(0.3)):          # pre-speech buffer: arrives before session opens
         hang.put((t0 - 0.3 + i * KHUC, k) if song else k)
     cau2 = []
 
@@ -67,7 +67,7 @@ def _chay(song: bool) -> tuple[_Phien, float]:
 
     threading.Thread(target=day, daemon=True).start()
     loa._phien(hang, TS, song)
-    # Câu 2 nhỏ hơn câu 1 — nhận ra theo nội dung, không theo giờ (câu 1 có thể còn đang phát trễ).
+    # Phrase 2 has lower amplitude than phrase 1 — detect by content, not timestamp (phrase 1 may still be catching up).
     ra_loa = next(t for t, p in phien.gui if speaker.muc_db(p) > speaker.NGUONG_IM_DB
                   and max(abs(x) for (x,) in struct.iter_unpack("<h", p)) <= CAU_2)
     return phien, ra_loa - cau2[0]
@@ -79,24 +79,24 @@ def _mau_tieng(phien: _Phien) -> int:
 
 def test_nguon_song_duoi_kip_qua_khoang_lang():
     phien, tre = _chay(song=True)
-    assert tre < 0.25                          # câu 2 ra loa gần như tức thì
-    # Không bỏ mẫu tiếng nói nào (sin 300 Hz: vài mẫu đúng 0 — so với nguồn, không so tuyệt đối).
+    assert tre < 0.25                          # phrase 2 reaches speaker almost immediately
+    # No speech samples dropped (300 Hz sine has some exact zeros — compare against source, not absolute count).
     goc = sum(1 for k in _song(0.5) + _song(0.5, CAU_2) for (x,) in struct.iter_unpack("<h", k) if x)
     assert _mau_tieng(phien) == goc
 
 
 def test_khong_phai_nguon_song_thi_phat_du_nhu_cu():
     phien, tre = _chay(song=False)
-    assert tre > 1.0                           # TTS / tệp: phát trọn, không bỏ gì
+    assert tre > 1.0                           # TTS / files: play completely without skipping silence
     assert sum(len(p) for _t, p in phien.gui) == 2 * int(TS * (0.3 + 0.5 + 1.0 + 0.5))
 
 
 def test_co_huy_dung_giua_bai():
-    """Stop / HA tắt: luồng phát thoát sau khúc đang gửi, bỏ phần còn trong hàng đợi."""
+    """Stop / HA shutdown: playback thread exits after the current chunk, discarding remaining queued audio."""
     phien = _Phien(0.0)
     loa = speaker.Speaker(None, lambda: phien)
     hang: queue.Queue = queue.Queue()
-    for k in _song(5.0):                       # 5 giây tiếng đã nằm sẵn trong hàng đợi
+    for k in _song(5.0):                       # 5 seconds of audio pre-queued
         hang.put(k)
     hang.put(None)
     huy = threading.Event()
@@ -108,7 +108,7 @@ def test_co_huy_dung_giua_bai():
 
 
 async def test_bi_huy_thi_luong_phat_thoat_ngay(hass):
-    """Đo 30/09/2026: HA mất 1 phút mới tắt được vì luồng phát YouTube ra loa camera còn gửi dở."""
+    """Measured 2026-09-30: HA took 1 min to shut down while a YouTube stream was still draining to the speaker."""
     import asyncio
 
     dong = threading.Event()

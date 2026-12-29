@@ -1,13 +1,13 @@
-"""Nói ra loa camera qua kênh tiếng ngược RTSP/ONVIF (EZVIZ, Hikvision, camera ONVIF).
+"""Speak to a camera speaker via RTSP/ONVIF audio backchannel (EZVIZ, Hikvision, ONVIF cameras).
 
-Python thuần, không phụ thuộc Home Assistant — cùng giao diện với ``talk.TalkSession``
-(``with``, ``send_pcm``) để ``Speaker`` dùng chung.
+Pure Python with no Home Assistant dependency — same interface as ``talk.TalkSession``
+(``with``, ``send_pcm``) so ``Speaker`` can use both interchangeably.
 
-Camera có kênh ngược thì khi được hỏi ``DESCRIBE`` kèm ``Require:
-www.onvif.org/ver20/backchannel`` sẽ trả thêm một đường tiếng ``a=sendonly`` (chiều
-camera NHẬN). Mở đường đó bằng ``SETUP`` (RTP chèn trong kết nối RTSP, TCP), ``PLAY``,
-rồi gửi gói RTP G.711 đúng nhịp. Đo thật 26/09/2026 trên camera EZVIZ: không có ISAPI
-(404), nhưng RTSP có kênh ngược PCMU 8 kHz; đủ năm bước đều 200.
+Cameras with a backchannel respond to ``DESCRIBE`` carrying ``Require:
+www.onvif.org/ver20/backchannel`` with an ``a=sendonly`` audio track (camera-receive direction).
+Open it via ``SETUP`` (TCP-interleaved RTP over RTSP) and ``PLAY``, then send paced G.711 RTP
+packets. Verified 2026-09-26 on an EZVIZ camera: ISAPI returned 404, while RTSP offered an
+8 kHz PCMU backchannel with 200 OK across all five steps.
 """
 
 from __future__ import annotations
@@ -23,23 +23,28 @@ import threading
 import time
 
 from .talk import KHOI, TAN_SO, AuthError, TalkError
+from .const import RTSP_PROFILE_GENERIC, RTSP_PROFILE_REOLINK_PCMU
 
 
 class NoBackchannelError(TalkError):
-    """Camera nói RTSP nhưng luồng này không có kênh tiếng ngược (không có loa, hoặc sai luồng)."""
+    """Camera speaks RTSP, but this stream has no audio backchannel (no speaker or wrong stream)."""
+
+
+class TalkAbortedError(TalkError):
+    """Raised when an RTSP talkback session is explicitly aborted."""
 
 CONG_RTSP = 554
-#: Đường dẫn luồng chính kiểu Hikvision — EZVIZ dùng đúng đường này.
+#: Hikvision-style main stream path — also used by EZVIZ.
 DUONG_MAC_DINH = "/Streaming/Channels/101"
 
 _BACKCHANNEL = "Require: www.onvif.org/ver20/backchannel\r\n"
-#: 20 ms mỗi gói RTP (160 mẫu 8 kHz) — nhịp chuẩn của G.711.
+#: 20 ms per RTP packet (160 samples at 8 kHz) — standard G.711 packetization.
 _MAU_GOI = 160
-#: Nhắc camera là phiên còn sống; máy chủ RTSP thường cắt phiên im quá 60 giây.
+#: Keepalive interval; RTSP servers typically drop idle sessions after 60 seconds.
 _GIU_GIAY = 25.0
 
 
-# ── G.711 (ITU-T), bản chuẩn của Sun g711.c. audioop đã bị bỏ khỏi Python 3.13. ──
+# ── G.711 (ITU-T), reference Sun g711.c implementation (audioop removed in Python 3.13). ──
 
 def _doan(v: int, bien: tuple[int, ...]) -> int:
     for i, b in enumerate(bien):
@@ -76,13 +81,13 @@ def _alaw(s: int) -> int:
 
 @functools.lru_cache(maxsize=2)
 def _bang(loai: int) -> bytes:
-    """Bảng tra 65.536 mẫu PCM16 → một byte G.711, dựng lần đầu cần (không tốn lúc nạp)."""
+    """65,536-entry PCM16 -> G.711 byte lookup table, built lazily on first use."""
     ham = _ulaw if loai == 0 else _alaw
     return bytes(ham(i - 65536 if i >= 32768 else i) for i in range(65536))
 
 
 def ma_hoa(pcm: bytes, loai: int) -> bytes:
-    """PCM16 LE mono → G.711 (``loai`` 0 = PCMU/µ-law, 8 = PCMA/A-law)."""
+    """Encode PCM16 LE mono to G.711 (``loai`` 0 = PCMU/u-law, 8 = PCMA/A-law)."""
     bang = _bang(loai)
     return bytes(bang[x & 0xFFFF] for x in array.array("h", pcm))
 
@@ -90,36 +95,47 @@ def ma_hoa(pcm: bytes, loai: int) -> bytes:
 # ── RTSP ────────────────────────────────────────────────────────────────────────
 
 def _md5(x: str) -> str:
-    # MD5 do giao thức (RFC 2617, xác thực Digest của RTSP) bắt buộc.
+    # MD5 is required by the RTSP Digest authentication specification (RFC 2617).
     return hashlib.md5(x.encode(), usedforsecurity=False).hexdigest()
 
 
 def duong_tieng_nguoc(sdp: str) -> tuple[str, int] | None:
-    """(control, payload) của đường tiếng camera NHẬN (sendonly) mang G.711; None nếu không có."""
+    """Return (control_uri, payload_type) for the camera-receive (sendonly) G.711 track, or None."""
     for m in re.split(r"\r?\n(?=m=)", sdp)[1:]:
         dong = m.splitlines()
         if not dong[0].startswith("m=audio") or "a=sendonly" not in dong:
             continue
         loai = [int(x) for x in dong[0].split()[3:] if x.isdigit()]
         ctl = next((d.split(":", 1)[1] for d in dong if d.startswith("a=control:")), "")
-        for chon in (0, 8):                     # ưu tiên µ-law — bản mẫu ONVIF và EZVIZ đều có
+        for chon in (0, 8):                     # prefer u-law — standard on ONVIF and EZVIZ
             if chon in loai:
                 return ctl, chon
     return None
 
 
 class RtspTalkSession:
-    """Một phiên nói qua kênh ngược RTSP. Dùng với ``with``. Chặn (blocking)."""
+    """One RTSP backchannel talk session. Use as a ``with`` context (blocking)."""
 
-    #: ``send_pcm`` nhận PCM16 mono ở tần số này.
+    #: ``send_pcm`` expects PCM16 mono at this sample rate.
     tan_so = TAN_SO
 
     def __init__(self, host: str, username: str, password: str, *, port: int = CONG_RTSP,
-                 path: str = DUONG_MAC_DINH, timeout: float = 5.0) -> None:
+                 path: str = DUONG_MAC_DINH, timeout: float = 5.0,
+                 abort: threading.Event | None = None,
+                 profile: str = RTSP_PROFILE_GENERIC) -> None:
+        if profile not in (RTSP_PROFILE_GENERIC, RTSP_PROFILE_REOLINK_PCMU):
+            raise TalkError("Unknown RTSP audio profile")
+        self.profile = profile
+        self.rtp_packets_sent = 0
+        self.rtp_payload_bytes = 0
+        self.rtp_padding_bytes = 0
+        self._pending_g711 = bytearray()
+        self._next_packet_at: float | None = None
         self.host, self.username, self.password = host, username, password
         self.port, self.timeout = port, timeout
         self.url = f"rtsp://{host}:{port}{path if path.startswith('/') else '/' + path}"
         self.sock: socket.socket | None = None
+        self._sock_lock = threading.Lock()
         self._cseq = 0
         self._xac_thuc: dict[str, str] | None = None
         self._phien = ""
@@ -127,10 +143,46 @@ class RtspTalkSession:
         self._seq = random.randint(0, 0xFFFF)
         self._ts = random.randint(0, 0xFFFFFFFF)
         self._ssrc = random.randint(0, 0xFFFFFFFF)
+        self._rtp_channel = 0
+        if profile == RTSP_PROFILE_REOLINK_PCMU:
+            self._ts = 0
         self._dau = True
         self._khoa_gui = threading.Lock()
         self._dung = threading.Event()
+        self._abort = abort or threading.Event()
+        self._aborted = False
+        self._teardown_sent = False
         self._luong: list[threading.Thread] = []
+
+    def is_aborted(self, abort: threading.Event | None = None) -> bool:
+        """Return True if this session or caller abort event has been triggered."""
+        return (
+            self._aborted
+            or self._dung.is_set()
+            or self._abort.is_set()
+            or (abort is not None and abort.is_set())
+        )
+
+    def _raise_if_aborted(self, abort: threading.Event | None = None) -> None:
+        if self.is_aborted(abort):
+            raise TalkAbortedError("RTSP talk session aborted")
+
+    def abort(self) -> None:
+        """Interrupt any in-flight connect/read/write immediately from another thread."""
+        self._aborted = True
+        self._dung.set()
+        self._abort.set()
+        with self._sock_lock:
+            sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def __enter__(self) -> "RtspTalkSession":
         try:
@@ -143,16 +195,17 @@ class RtspTalkSession:
     def __exit__(self, *_exc) -> None:
         self.close()
 
-    # -- yêu cầu / trả lời (chỉ dùng trước khi luồng nhận chạy) --
+    # -- request / response (used only before the receiver thread starts) --
 
     def _doc_tra_loi(self) -> tuple[int, str, str]:
         du = b""
         while b"\r\n\r\n" not in du:
+            self._raise_if_aborted()
             c = self.sock.recv(4096)
             if not c:
                 raise ConnectionError("camera closed the RTSP connection")
             du += c
-            # Gói RTP/RTCP chèn giữa ("$" + kênh + độ dài) đứng trước trả lời: bỏ qua.
+            # Skip interleaved RTP/RTCP packets ("$" + channel + length) preceding the RTSP reply.
             while du[:1] == b"$" and len(du) >= 4:
                 n = struct.unpack(">H", du[2:4])[0]
                 if len(du) < 4 + n:
@@ -162,6 +215,7 @@ class RtspTalkSession:
         dau_s = dau.decode(errors="replace")
         m = re.search(r"Content-Length:\s*(\d+)", dau_s, re.I)
         while m and len(than) < int(m.group(1)):
+            self._raise_if_aborted()
             c = self.sock.recv(4096)
             if not c:
                 break
@@ -189,8 +243,12 @@ class RtspTalkSession:
     def _yeu_cau(self, method: str, uri: str, them: str = "", *, cho: bool = True
                  ) -> tuple[int, str, str]:
         for lan in range(2):
+            if method != "TEARDOWN":
+                self._raise_if_aborted()
             self._cseq += 1
             with self._khoa_gui:
+                if self.sock is None:
+                    raise ConnectionError("RTSP socket is closed")
                 self.sock.sendall((f"{method} {uri} RTSP/1.0\r\nCSeq: {self._cseq}\r\n"
                                    f"User-Agent: dahua_talk\r\n{_BACKCHANNEL}{them}"
                                    f"{self._dau_xac_thuc(method, uri)}\r\n").encode())
@@ -208,10 +266,15 @@ class RtspTalkSession:
             return ma, dau, than
         raise AuthError("login refused")
 
-    # -- mở / phát / đóng --
+    # -- open / stream / close --
 
     def _mo(self) -> None:
-        self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        self._raise_if_aborted()
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        with self._sock_lock:
+            self.sock = sock
+        if self.is_aborted():
+            self._raise_if_aborted()
         ma, dau, sdp = self._yeu_cau("DESCRIBE", self.url, "Accept: application/sdp\r\n")
         if ma != 200:
             raise TalkError(f"DESCRIBE failed ({ma})")
@@ -219,89 +282,185 @@ class RtspTalkSession:
         if tim is None:
             raise NoBackchannelError("camera has no RTSP/ONVIF audio backchannel on this stream")
         ctl, self._loai = tim
+        if self.profile == RTSP_PROFILE_REOLINK_PCMU and self._loai != 0:
+            raise NoBackchannelError("Reolink PCMU profile requires a PCMU backchannel")
         goc = re.search(r"Content-Base:\s*(\S+)", dau, re.I)
         goc = goc.group(1) if goc else self.url
         if not ctl.startswith("rtsp://"):
             ctl = goc.rstrip("/") + "/" + ctl.lstrip("/")
+        self._raise_if_aborted()
         ma, dau, _ = self._yeu_cau("SETUP", ctl, "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
         phien = re.search(r"Session:\s*([^;\r\n]+)", dau, re.I)
         if ma != 200 or not phien:
             raise TalkError(f"SETUP of the backchannel failed ({ma})")
         self._phien = phien.group(1).strip()
-        ma, _, _ = self._yeu_cau("PLAY", goc, f"Session: {self._phien}\r\nRange: npt=0.000-\r\n")
+        transport = re.search(r"Transport:\s*([^\r\n]+)", dau, re.I)
+        channels = re.search(r"interleaved=(\d+)-(\d+)", transport.group(1), re.I) if transport else None
+        if self.profile == RTSP_PROFILE_REOLINK_PCMU:
+            if not channels or not 0 <= int(channels.group(1)) < int(channels.group(2)) <= 255:
+                raise TalkError("Invalid negotiated RTSP interleaved channels")
+            self._rtp_channel = int(channels.group(1))
+        self._raise_if_aborted()
+        range_header = "" if self.profile == RTSP_PROFILE_REOLINK_PCMU else "Range: npt=0.000-\r\n"
+        ma, _, _ = self._yeu_cau("PLAY", goc, f"Session: {self._phien}\r\n{range_header}")
         if ma != 200:
             raise TalkError(f"PLAY failed ({ma})")
-        self.sock.settimeout(None)
+        self.sock.settimeout(2.0)
         for dich, ten in ((self._xa, "rtsp-talk-rx"), (self._giu, "rtsp-talk-keepalive")):
             self._luong.append(threading.Thread(target=dich, name=ten, daemon=True))
             self._luong[-1].start()
 
     def _xa(self) -> None:
-        """Đọc bỏ mọi thứ camera gửi (RTCP, trả lời giữ phiên) — không đọc thì đầy bộ đệm."""
-        try:
-            while not self._dung.is_set() and self.sock.recv(4096):
-                pass
-        except OSError:
-            pass
+        """Drain everything sent by the camera (RTCP, keepalive replies) so the socket buffer never fills."""
+        while not self._dung.is_set():
+            with self._sock_lock:
+                sock = self.sock
+            if sock is None:
+                return
+            try:
+                data = sock.recv(4096)
+                if not data:
+                    return
+            except TimeoutError:
+                continue
+            except OSError:
+                return
 
     def _giu(self) -> None:
         goc = self.url
         while not self._dung.wait(_GIU_GIAY):
+            if self.is_aborted():
+                return
             try:
                 self._yeu_cau("GET_PARAMETER", goc, f"Session: {self._phien}\r\n", cho=False)
-            except OSError:
+            except (OSError, TalkError):
                 return
 
-    def send_pcm(self, pcm: bytes) -> None:
-        """PCM16 LE mono 8 kHz → gói RTP G.711 20 ms, gửi đúng nhịp thời gian thực."""
+    def send_pcm(self, pcm: bytes, abort: threading.Event | None = None) -> int:
+        """Encode PCM16 LE mono 8 kHz to 20 ms G.711 RTP packets paced in real time.
+
+        Checks cooperative abort before every 20 ms RTP packet and wakes immediately
+        if aborted during inter-packet pacing. Returns bytes actually sent.
+        """
+        if self.profile == RTSP_PROFILE_REOLINK_PCMU:
+            if self.is_aborted(abort):
+                return 0
+            self._pending_g711.extend(ma_hoa(pcm, 0))
+            sent = 0
+            while len(self._pending_g711) >= 1024:
+                payload = bytes(self._pending_g711[:1024])
+                if not self._send_reolink_packet(payload, abort):
+                    break
+                del self._pending_g711[:1024]
+                sent += 2048
+            return sent
         t0 = time.monotonic()
         buoc = _MAU_GOI * 2
+        sent_bytes = 0
+        wait_event = abort if abort is not None else self._abort
         for i in range(0, len(pcm), buoc):
-            tai = ma_hoa(pcm[i:i + buoc], self._loai)
+            if self.is_aborted(abort):
+                break
+            slice_pcm = pcm[i:i + buoc]
+            tai = ma_hoa(slice_pcm, self._loai)
             rtp = struct.pack(">BBHII", 0x80, (0x80 if self._dau else 0) | self._loai,
                               self._seq, self._ts, self._ssrc) + tai
             with self._khoa_gui:
+                if self.is_aborted(abort) or self.sock is None:
+                    break
                 self.sock.sendall(b"$\x00" + struct.pack(">H", len(rtp)) + rtp)
+            sent_bytes += len(slice_pcm)
+            self.rtp_packets_sent += 1
+            self.rtp_payload_bytes += len(tai)
             self._dau = False
             self._seq = (self._seq + 1) & 0xFFFF
             self._ts = (self._ts + len(tai)) & 0xFFFFFFFF
             cho = t0 + (i + buoc) / (2 * TAN_SO) - time.monotonic()
             if cho > 0:
-                time.sleep(cho)
+                if wait_event.wait(cho) or self.is_aborted(abort):
+                    break
+        return sent_bytes
+
+    def _send_reolink_packet(self, payload: bytes, abort: threading.Event | None) -> bool:
+        """Reolink PCMU uses full 1024-sample frames and a continuous sample clock."""
+        rtp = struct.pack(">BBHII", 0x80, 0x80, self._seq, self._ts, self._ssrc) + payload
+        with self._khoa_gui:
+            if self.is_aborted(abort) or self.sock is None:
+                return False
+            self.sock.sendall(b"$" + bytes([self._rtp_channel]) + struct.pack(">H", len(rtp)) + rtp)
+        self.rtp_packets_sent += 1
+        self.rtp_payload_bytes += len(payload)
+        self._seq = (self._seq + 1) & 0xFFFF
+        self._ts = (self._ts + len(payload)) & 0xFFFFFFFF
+        now = time.monotonic()
+        self._next_packet_at = max(self._next_packet_at or now, now) + len(payload) / TAN_SO
+        (abort if abort is not None else self._abort).wait(max(0, self._next_packet_at - time.monotonic()))
+        return True
+
+    def finish_pcm(self, abort: threading.Event | None = None) -> int:
+        """Flush a natural final frame, padding with G.711 silence; never flush on abort."""
+        if self.profile != RTSP_PROFILE_REOLINK_PCMU or self.is_aborted(abort):
+            self._pending_g711.clear()
+            return 0
+        count = len(self._pending_g711)
+        if count:
+            padding = 1024 - count
+            payload = bytes(self._pending_g711) + b"\xff" * padding
+            self._pending_g711.clear()
+            if not self._send_reolink_packet(payload, abort):
+                return 0
+            self.rtp_padding_bytes += padding
+        if self.rtp_packets_sent:
+            # Camera acknowledges transport, not acoustic completion. Lab-validated
+            # drain is interruptible and never applied during a human abort.
+            (abort if abort is not None else self._abort).wait(3.0)
+        return count * 2
 
     def close(self) -> None:
         self._dung.set()
-        if self.sock is not None:
-            if self._phien:
+        with self._sock_lock:
+            sock = self.sock
+        if sock is not None:
+            if self._phien and not self._aborted:
                 try:
+                    sock.settimeout(0.3)
                     self._yeu_cau("TEARDOWN", self.url, f"Session: {self._phien}\r\n", cho=False)
-                except OSError:
+                    self._teardown_sent = True
+                except (OSError, TalkError):
                     pass
             try:
-                self.sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self.sock.close()
-        self.sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+        with self._sock_lock:
+            self.sock = None
         for t in self._luong:
             if t is not threading.current_thread():
-                t.join(2)
+                t.join(1.0)
+        self._luong.clear()
 
 
 def check_rtsp_talk(host: str, username: str, password: str, port: int = CONG_RTSP,
-                    path: str = DUONG_MAC_DINH) -> None:
-    """Hỏi camera có kênh ngược (đăng nhập + DESCRIBE), không phát gì. Ném như ``talk.check_login``."""
-    s = RtspTalkSession(host, username, password, port=port, path=path)
+                    path: str = DUONG_MAC_DINH, *, profile: str = RTSP_PROFILE_GENERIC) -> None:
+    """Probe whether the camera supports an RTSP backchannel (auth + DESCRIBE) without emitting audio."""
+    s = RtspTalkSession(host, username, password, port=port, path=path, profile=profile)
     try:
         s.sock = socket.create_connection((host, port), timeout=s.timeout)
         ma, _, sdp = s._yeu_cau("DESCRIBE", s.url, "Accept: application/sdp\r\n")
         if ma != 200:
             raise TalkError(f"DESCRIBE failed ({ma})")
-        if duong_tieng_nguoc(sdp) is None:
+        backchannel = duong_tieng_nguoc(sdp)
+        if backchannel is None:
             raise NoBackchannelError("camera has no RTSP/ONVIF audio backchannel on this stream")
+        if profile == RTSP_PROFILE_REOLINK_PCMU and backchannel[1] != 0:
+            raise NoBackchannelError("Reolink PCMU profile requires a PCMU audio backchannel")
     finally:
         s.close()
 
 
 __all__ = ["CONG_RTSP", "DUONG_MAC_DINH", "KHOI", "NoBackchannelError", "RtspTalkSession",
-           "check_rtsp_talk", "ma_hoa"]
+           "TalkAbortedError", "check_rtsp_talk", "ma_hoa"]

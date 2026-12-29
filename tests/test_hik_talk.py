@@ -1,9 +1,8 @@
-"""Loa EZVIZ / Hikvision qua HCNetSDK cổng 8000 — chương trình trợ giúp và ffmpeg giả lập.
+"""EZVIZ / Hikvision speaker via HCNetSDK port 8000 — simulated helper binary and ffmpeg.
 
-Đo thật 28/09/2026 trên EZVIZ H6C (không có kênh ngược RTSP, không ONVIF, HTTP bị khoá):
-chương trình trợ giúp chạy qua trình nạp glibc ngay trong container HA Alpine, camera báo
-AAC 16 kHz, loa phát — mic hai camera Imou gần đó bắt đỉnh 1 kHz cao hơn nền 15–19 dB đúng lúc
-phát.
+Verified 2026-09-28 on EZVIZ H6C (no RTSP backchannel, no ONVIF, HTTP blocked): the helper ran via
+the bundled glibc loader inside HA Alpine, the camera reported 16 kHz AAC, and nearby camera mics
+measured a 1 kHz peak 15-19 dB above noise floor during playback.
 """
 
 import stat
@@ -18,7 +17,7 @@ import pytest
 from custom_components.dahua_talk import hik_talk
 from custom_components.dahua_talk.talk import AuthError, TalkError
 
-ADTS = bytes([0xFF, 0xF1, 0x60, 0x40, 0x01, 0x5F, 0xFC]) + b"a" * 3      # một khung dài 10
+ADTS = bytes([0xFF, 0xF1, 0x60, 0x40, 0x01, 0x5F, 0xFC]) + b"a" * 3      # 10-byte frame
 
 
 def _tep(p: Path, noi_dung: str) -> str:
@@ -29,8 +28,8 @@ def _tep(p: Path, noi_dung: str) -> str:
 
 @pytest.fixture
 def gia(tmp_path):
-    """Trợ giúp giả nói đúng giao thức (ghi số lần đăng nhập + khung từng lượt) + ffmpeg giả
-    (mỗi 2048 byte PCM → một khung ADTS)."""
+    """Fake helper implementing the exact pipe protocol (logging logins + per-turn frame counts)
+    plus fake ffmpeg (one ADTS frame per 2048 PCM bytes)."""
     ghi = tmp_path / "nhan.txt"
     tro_giup = _tep(tmp_path / "hik_noi", f"""
 import os, struct, sys
@@ -55,7 +54,7 @@ while len(d := sys.stdin.buffer.read(4)) == 4:
         k = sys.stdin.buffer.read(n)
         assert k == {ADTS!r}
         if not mo:
-            continue                                     # khung lạc khi kênh đã đóng: bỏ (như hik_noi.c)
+            continue                                     # drop stray frame while closed (matches hik_noi.c)
         n_khung += 1
         if n_khung == int(os.environ.get("HIK_HONG_SAU", "0")):
             bao.write("LOI gửi tiếng hỏng (mã 41)\\n"); mo = False
@@ -80,16 +79,16 @@ def test_luot_noi_gui_khung_adts_dung_giao_thuc_va_giu_nhip(gia):
     t0 = time.monotonic()
     with mo() as s:
         assert (s.ma, s.tan_so) == ("AAC", 16000)
-        s.send_pcm(b"\x00\x01" * 16000)                   # 1 giây ở 16 kHz = 32 000 byte
-    assert time.monotonic() - t0 >= 0.8                   # trả về gần lúc tiếng dứt
-    # 32 000 byte / 2048 = 15 khung trọn + 1 khung phần dư cuối (ffmpeg giả nhả mọi lần đọc)
+        s.send_pcm(b"\x00\x01" * 16000)                   # 1 s at 16 kHz = 32,000 bytes
+    assert time.monotonic() - t0 >= 0.8                   # returns near end of playback
+    # 32,000 bytes / 2048 = 15 full frames + 1 trailing frame (fake ffmpeg emits on every read)
     assert _nhat_ky(ghi) == ["dang_nhap", "luot 16"]
     mo.close()
     assert _nhat_ky(ghi)[-1] == "dang_xuat"
 
 
 def test_giu_dang_nhap_giua_cac_luot_noi(gia):
-    """Đo 29/09/2026: đăng nhập H6C 0,6–1,3 s, mở kênh 0,02–0,27 s — lượt sau không đăng nhập lại."""
+    """Measured 2026-09-29: H6C login 0.6-1.3 s vs channel open 0.02-0.27 s — subsequent turns reuse login."""
     ffmpeg, ghi = gia
     mo = hik_talk.MoPhienHik("10.0.0.9", "admin", "MA", sdk_dir="/x", ffmpeg=ffmpeg)
     for _ in range(3):
@@ -104,7 +103,7 @@ def test_ban_tro_giup_chet_thi_dang_nhap_lai_mot_lan(gia):
     mo = hik_talk.MoPhienHik("10.0.0.9", "admin", "MA", sdk_dir="/x", ffmpeg=ffmpeg)
     with mo() as s:
         s.send_pcm(b"\x00\x01" * 2048)
-    mo._tg.p.kill()                                       # camera khởi động lại / tiến trình chết
+    mo._tg.p.kill()                                       # camera rebooted / helper process died
     mo._tg.p.wait()
     with mo() as s:
         s.send_pcm(b"\x00\x01" * 2048)
@@ -117,7 +116,7 @@ def test_sap_toi_luc_tu_thoat_vi_ngoi_yen_thi_dung_ban_moi(gia):
     mo = hik_talk.MoPhienHik("10.0.0.9", "admin", "MA", sdk_dir="/x", ffmpeg=ffmpeg)
     with mo() as s:
         s.send_pcm(b"\x00\x01" * 2048)
-    mo._tg.ranh_tu -= hik_talk.NGHI_GIAY                # đã ngồi yên quá lâu
+    mo._tg.ranh_tu -= hik_talk.NGHI_GIAY                # helper has been idle too long
     with mo() as s:
         s.send_pcm(b"\x00\x01" * 2048)
     mo.close()
@@ -125,14 +124,14 @@ def test_sap_toi_luc_tu_thoat_vi_ngoi_yen_thi_dung_ban_moi(gia):
 
 
 def test_camera_chua_nha_kenh_thi_cho_roi_mo_lai(gia, monkeypatch):
-    """Đo 29/09/2026: mở lại ngay sau lúc đóng thì H6C từ chối (mã 29); ~1,2 s sau là mở được."""
+    """Measured 2026-09-29: reopening right after close fails with code 29 on H6C; succeeds after ~1.2 s."""
     ffmpeg, ghi = gia
     monkeypatch.setenv("HIK_BAN_CON", "2")
     mo = hik_talk.MoPhienHik("10.0.0.9", "admin", "MA", sdk_dir="/x", ffmpeg=ffmpeg)
     t0 = time.monotonic()
     with mo() as s:
         s.send_pcm(b"\x00\x01" * 2048)
-    assert time.monotonic() - t0 >= 0.6                   # hai lần chờ 0,3 s
+    assert time.monotonic() - t0 >= 0.6                   # two 0.3 s retry waits
     mo.close()
     assert _nhat_ky(ghi) == ["dang_nhap", "luot 2", "dang_xuat"]
 
@@ -208,15 +207,15 @@ def test_mo_phien_noi_chon_hik():
 
 
 def test_issue2_camera_rot_mang_giua_bai_thi_bao_loi_khong_gui_tiep(gia, monkeypatch):
-    """Issue #2 (30/09/2026): EZVIZ rớt mạng giữa bài mà loa «đang phát» thêm 44 phút — hik_noi bỏ qua kết quả gửi.
-    Nay chương trình trợ giúp báo «LOI …» giữa lượt và ``send_pcm`` ném ``TalkError`` ngay."""
+    """Issue #2 (2026-09-30): EZVIZ dropped offline mid-track while speaker stayed playing for 44 min because
+    hik_noi ignored send errors. Now the helper emits ``LOI ...`` mid-turn and ``send_pcm`` raises ``TalkError``."""
     ffmpeg, _ghi = gia
     monkeypatch.setenv("HIK_HONG_SAU", "3")
     mo = hik_talk.MoPhienHik("10.0.0.9", "admin", "MA", sdk_dir="/x", ffmpeg=ffmpeg)
     t0 = time.monotonic()
     with pytest.raises(TalkError, match="gửi tiếng hỏng"):
         with mo() as s:
-            for _ in range(30):                           # 30 giây tiếng nếu không ai chặn
+            for _ in range(30):                           # 30 s of audio if nothing stops it
                 s.send_pcm(b"\x00\x01" * 16000)
     assert time.monotonic() - t0 < 8
     mo.close()

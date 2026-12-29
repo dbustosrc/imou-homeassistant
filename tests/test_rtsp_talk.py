@@ -1,7 +1,7 @@
-"""Kênh tiếng ngược RTSP/ONVIF — camera giả nói đúng trình tự RTSP của camera EZVIZ thật.
+"""RTSP/ONVIF backchannel — fake camera speaking the exact RTSP sequence of a real EZVIZ camera.
 
-SDP của camera giả chép từ camera EZVIZ thật (26/09/2026): chỉ khi được hỏi kèm
-``Require: www.onvif.org/ver20/backchannel`` mới có đường tiếng ``sendonly`` (trackID=4).
+SDP copied from a real EZVIZ camera (2026-09-26): only replies with a ``sendonly`` audio track
+(trackID=4) when requested with ``Require: www.onvif.org/ver20/backchannel``.
 """
 
 import hashlib
@@ -43,7 +43,7 @@ a=rtpmap:104 mpeg4-generic/16000/1
 
 
 class CameraRtsp:
-    """Máy chủ RTSP giả: Digest bắt buộc, có/không có kênh ngược, ghi lại gói RTP nhận."""
+    """Fake RTSP server: requires Digest auth, toggles backchannel presence, records received RTP packets."""
 
     def __init__(self, mat_khau="mk", co_nguoc=True, pt=0):
         self.mat_khau, self.co_nguoc, self.pt = mat_khau, co_nguoc, pt
@@ -149,7 +149,7 @@ def cam():
 
 
 def _cho_dong(c):
-    """Camera giả đọc ở luồng riêng: chờ nó nhận tới TEARDOWN rồi mới xét gói đã nhận."""
+    """Fake camera reads in a background thread: wait until it receives TEARDOWN before inspecting packets."""
     for _ in range(100):
         if any(m == "TEARDOWN" for m, _, _ in c.yeu_cau):
             return
@@ -157,7 +157,7 @@ def _cho_dong(c):
 
 
 def test_ma_hoa_g711_dung_ban_chuan():
-    """Giá trị lấy từ audioop.lin2ulaw / lin2alaw (bản chuẩn ITU; audioop bị bỏ ở Python 3.13)."""
+    """Reference values from audioop.lin2ulaw / lin2alaw (ITU standard; audioop removed in Python 3.13)."""
     mau = struct.pack("<7h", 0, 1, -1, 1000, -1000, 32767, -32768)
     assert rtsp_talk.ma_hoa(mau, 0) == bytes([0xFF, 0xFF, 0x7E, 0xCE, 0x4E, 0x80, 0x00])
     assert rtsp_talk.ma_hoa(mau, 8) == bytes([0xD5, 0xD5, 0x55, 0xFA, 0x7A, 0xAA, 0x2A])
@@ -166,23 +166,23 @@ def test_ma_hoa_g711_dung_ban_chuan():
 def test_tim_duong_tieng_nguoc_tu_sdp_ezviz():
     co = SDP_EZVIZ.format(host="h", nguoc=NGUOC.format(pt=0, ten="PCMU", host="h"))
     assert rtsp_talk.duong_tieng_nguoc(co) == ("rtsp://h/Streaming/Channels/101/trackID=4", 0)
-    # Không hỏi kiểu ONVIF thì camera chỉ trả đường tiếng recvonly — không phải kênh ngược.
+    # Without ONVIF backchannel header, the camera only advertises recvonly audio — not a backchannel.
     assert rtsp_talk.duong_tieng_nguoc(SDP_EZVIZ.format(host="h", nguoc="")) is None
 
 
 def test_phien_noi_gui_rtp_pcmu_dung_nhip_va_dong_phien(cam):
     c = cam()
-    pcm = struct.pack("<800h", *([1000] * 800))                    # 0,1 giây 8 kHz
+    pcm = struct.pack("<800h", *([1000] * 800))                    # 0.1 s at 8 kHz
     with rtsp_talk.RtspTalkSession("127.0.0.1", "admin", "mk", port=c.cong) as s:
         s.send_pcm(pcm)
     _cho_dong(c)
     cac = [m for m, _, _ in c.yeu_cau]
     assert cac[:4] == ["DESCRIBE", "DESCRIBE", "SETUP", "PLAY"] and cac[-1] == "TEARDOWN"
-    assert all(req for _, _, req in c.yeu_cau)                    # luôn hỏi kiểu ONVIF
-    assert c.yeu_cau[2][1].endswith("/trackID=4")                  # SETUP đúng đường tiếng ngược
+    assert all(req for _, _, req in c.yeu_cau)                    # always includes ONVIF backchannel header
+    assert c.yeu_cau[2][1].endswith("/trackID=4")                  # SETUP targets the backchannel track
     goi = [g for kenh, g in c.rtp if kenh == 0]
     assert len(goi) == 5 and all(len(g) == 12 + 160 for g in goi)
-    assert goi[0][1] == 0x80 and all(g[1] == 0 for g in goi[1:])   # marker gói đầu, PT 0 = PCMU
+    assert goi[0][1] == 0x80 and all(g[1] == 0 for g in goi[1:])   # marker on first packet, PT 0 = PCMU
     seq = [struct.unpack(">H", g[2:4])[0] for g in goi]
     ts = [struct.unpack(">I", g[4:8])[0] for g in goi]
     assert all((b - a) & 0xFFFF == 1 for a, b in zip(seq, seq[1:]))
@@ -209,4 +209,4 @@ def test_luong_khong_co_kenh_nguoc(cam):
     c = cam(co_nguoc=False)
     with pytest.raises(rtsp_talk.NoBackchannelError):
         rtsp_talk.check_rtsp_talk("127.0.0.1", "admin", "mk", port=c.cong)
-    assert not any(m == "SETUP" for m, _, _ in c.yeu_cau)          # chỉ hỏi, không mở phiên
+    assert not any(m == "SETUP" for m, _, _ in c.yeu_cau)          # probe only, do not open a session

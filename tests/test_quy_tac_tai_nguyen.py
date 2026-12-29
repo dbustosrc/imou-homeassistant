@@ -1,4 +1,4 @@
-"""Quy tắc tài nguyên (docs/QUY-TAC-TAI-NGUYEN.md): canh bằng AST để không tái phạm."""
+"""Resource rules (docs/QUY-TAC-TAI-NGUYEN.md): enforced via AST to prevent regressions."""
 import ast
 import asyncio
 from pathlib import Path
@@ -26,8 +26,8 @@ def test_hang_doi_luon_co_tran():
 
 
 def test_khong_chan_vong_lap_trong_ma_bat_dong_bo():
-    """Không ``requests``/``urllib.request`` và không ``subprocess.run`` ở bất kỳ đâu; ``time.sleep`` chỉ trong hàm ĐỒNG BỘ
-    (chạy ở luồng riêng của hik_talk/rtsp_talk/http_talk), không trong ``async def``."""
+    """Forbid ``requests``/``urllib.request`` and ``subprocess.run`` everywhere; ``time.sleep`` is only
+    allowed inside synchronous functions (worker threads in hik_talk/rtsp_talk/http_talk), never in ``async def``."""
     loi = []
     for p in TEP:
         cay = ast.parse(p.read_text(encoding="utf-8"))

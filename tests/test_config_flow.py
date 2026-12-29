@@ -1,4 +1,4 @@
-"""Thêm camera qua giao diện: đăng nhập thử một lần, lỗi thì báo đúng chỗ."""
+"""UI camera setup flow: single login check and field-level error reporting."""
 
 from unittest import mock
 
@@ -14,7 +14,7 @@ NHAP = {"name": "Cam cửa", "host": "192.168.1.64", "port": 37777, "username": 
 
 
 async def _mo(hass, loai="imou"):
-    # assist_pipeline cần conversation, conversation cần lõi "homeassistant" dựng trước.
+    # assist_pipeline needs conversation, and conversation needs core "homeassistant" set up first.
     assert await async_setup_component(hass, "homeassistant", {})
     kq = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
     assert kq["type"] is FlowResultType.MENU and kq["menu_options"] == ["imou", "ezviz", "onvif"]
@@ -46,7 +46,7 @@ async def test_khong_noi_duoc(hass):
     with mock.patch("custom_components.dahua_talk.config_flow.check_login", side_effect=OSError("timed out")):
         kq = await hass.config_entries.flow.async_configure(flow, NHAP)
     assert kq["errors"] == {"base": "cannot_connect"}
-    # Form báo lỗi vẫn mở — thử lại ngay trên đó như người dùng.
+    # Form stays open after error — retry directly on the same flow like a user.
     with mock.patch("custom_components.dahua_talk.config_flow.check_login", side_effect=TalkError("x")):
         kq = await hass.config_entries.flow.async_configure(flow, NHAP)
     assert kq["errors"] == {"base": "cannot_connect"}
@@ -60,7 +60,7 @@ async def test_url_mic_sai_khong_dang_nhap_thu(hass):
     dn.assert_not_called()
 
 
-# ── Cấu hình lại: sửa IP / tài khoản / URL mic mà GIỮ khoá bộ đàm ──────────────────────
+# ── Reconfigure: update IP / credentials / mic URL while preserving the intercom key ─────
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
@@ -74,7 +74,7 @@ async def _mo_sua(hass, **them):
     entry.add_to_hass(hass)
     kq = await entry.start_reconfigure_flow(hass)
     assert kq["type"] is FlowResultType.FORM and kq["step_id"] == "reconfigure"
-    # Mật khẩu cũ không được gửi ra form.
+    # Existing password must never be sent back into the form.
     assert "mk" not in str(kq["data_schema"]({}))
     return entry, kq["flow_id"]
 
@@ -131,7 +131,7 @@ async def test_sua_url_mic_sai(hass):
     assert kq["errors"] == {"mic_url": "invalid_mic_url"}
 
 
-# ── Camera EZVIZ / Hikvision / ONVIF: nói qua kênh tiếng ngược RTSP ─────────────────────
+# ── EZVIZ / Hikvision / ONVIF cameras: talk via RTSP backchannel ────────────────────────
 
 async def test_ezviz_chi_hoi_ip_va_ma_xac_minh(hass):
     flow = await _mo(hass, "ezviz")
@@ -190,15 +190,15 @@ def test_chon_phien_noi_theo_cau_hinh():
     from custom_components.dahua_talk.rtsp_talk import RtspTalkSession
     from custom_components.dahua_talk.http_talk import MoPhienImou
     cu = _mo_phien_noi({"host": "h", "port": 37777, "username": "u", "password": "p"})
-    assert isinstance(cu, MoPhienImou) and cu.tan_so == 16000         # mục cũ: Imou/Dahua, 8086 trước
-    assert cu.port == 37777                                             # dự phòng 37777 giữ cổng đã khai
+    assert isinstance(cu, MoPhienImou) and cu.tan_so == 16000         # legacy entry: Imou/Dahua, 8086 first
+    assert cu.port == 37777                                             # port 37777 fallback keeps configured port
     moi = _mo_phien_noi({"host": "h", "port": 554, "username": "u", "password": "p",
                          "talk_protocol": "rtsp", "rtsp_path": "/Streaming/Channels/101"})()
     assert isinstance(moi, RtspTalkSession) and moi.url == "rtsp://h:554/Streaming/Channels/101"
 
 
 async def test_ezviz_tick_nghe_mic_tu_dung_url(hass):
-    """Mật khẩu có "@" — URL tự dựng phải mã hoá thành %40 (lỗi hay gặp khi gõ tay)."""
+    """Password containing "@" — auto-built URL must percent-encode it as %40 (common manual typing mistake)."""
     flow = await _mo(hass, "ezviz")
     with mock.patch("custom_components.dahua_talk.config_flow.check_rtsp_talk"), \
             mock.patch("custom_components.dahua_talk.async_setup_entry", return_value=True):
@@ -227,7 +227,7 @@ async def test_ezviz_doi_mat_khau_url_mic_doi_theo_va_form_khong_lo_mat_khau(has
         "nghe_mic": True, "mic_url": cu, "mic_url_rieng": "", "intercom_key": KHOA})
     entry.add_to_hass(hass)
     kq = await entry.start_reconfigure_flow(hass)
-    assert "OLDPW" not in str(kq["data_schema"]({}))           # URL có mật khẩu không ra form
+    assert "OLDPW" not in str(kq["data_schema"]({}))           # auto-built URL with password never shown in form
     with mock.patch("custom_components.dahua_talk.config_flow.check_rtsp_talk"), \
             mock.patch("custom_components.dahua_talk.async_setup_entry", return_value=True):
         kq = await hass.config_entries.flow.async_configure(

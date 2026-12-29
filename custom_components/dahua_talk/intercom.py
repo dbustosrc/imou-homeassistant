@@ -1,17 +1,16 @@
-"""Bộ đàm: mic điện thoại (thẻ WebRTC Camera qua go2rtc) → loa camera, ngay trong HA.
+"""Intercom: phone mic (WebRTC Camera card via go2rtc) -> camera speaker, directly inside HA.
 
-Thẻ ``custom:webrtc-camera`` có ``media: video,audio,microphone`` gửi mic vào
-go2rtc; go2rtc (từ 1.9.10) đẩy tiếng vào stdin một lệnh ``exec:…#backchannel=1``;
-lệnh ấy (ffmpeg) POST luồng A-law 8 kHz tới view dưới đây, và view phát ra loa
-camera qua ``Speaker`` — dùng chung khoá phiên với TTS và thông báo.
+The ``custom:webrtc-camera`` card with ``media: video,audio,microphone`` streams the mic into
+go2rtc; go2rtc (since 1.9.10) pipes audio into stdin of an ``exec:...#backchannel=1`` command;
+that command (ffmpeg) POSTs an 8 kHz A-law stream to the view below, which plays to the camera
+speaker through ``Speaker`` — sharing the session lock with TTS and announcements.
 
-Kênh nói chỉ mở KHI CÓ TIẾNG NGƯỜI và đóng sau một quãng im: camera tự tắt mic
-của nó suốt lúc kênh nói mở, mà trình duyệt gửi tiếng liên tục suốt lúc thẻ còn
-mở — mở kênh suốt thì không bao giờ nghe được người bên camera trả lời.
+The talk channel opens ONLY WHEN SPEECH IS DETECTED and closes after a silence window: the camera
+mutes its own mic whenever the talk channel is open, while the browser streams continuously while
+the card is open — holding the channel open permanently would prevent hearing the person at the camera.
 
-go2rtc không gửi được header ``Authorization`` từ lệnh exec, nên đường POST dùng
-khoá ngẫu nhiên riêng từng camera trong URL; khoá chỉ phát được tiếng ra loa của
-đúng camera ấy.
+go2rtc cannot attach an ``Authorization`` header from an exec command, so the POST endpoint uses
+a per-camera random secret key in the URL; the key only grants playback to that specific camera.
 """
 
 from __future__ import annotations
@@ -33,27 +32,28 @@ from .const import DOMAIN
 from .hang_doi import NOI_QUEUE_TOI_DA_KHUC, day_bo_cu_nhat
 from .speaker import NGUONG_IM_DB, muc_db
 from .talk import TAN_SO
+from .error_logging import log_exception
 
 if TYPE_CHECKING:
     from .speaker import Speaker
 
 _LOGGER = logging.getLogger(__name__)
 
-#: Mức coi là có tiếng người (dBFS, RMS từng khúc). Mic tắt trong trình duyệt gửi
-#: số 0; phòng yên sau lọc ồn của trình duyệt dưới -55.
+#: Threshold considered human speech (dBFS, per-chunk RMS). Muted browser mic sends
+#: zeros; a quiet room after browser noise suppression stays below -55 dBFS.
 NGUONG_DB = NGUONG_IM_DB
-#: Im ngần này giây thì đóng kênh để nghe bên kia.
+#: Silence duration (seconds) before closing the channel so the remote side can be heard.
 IM_GIAY = 1.5
-#: Giữ ngần này giây tiếng ngay trước lúc có tiếng — khỏi mất âm đầu câu.
+#: Pre-speech ring buffer duration (seconds) to avoid clipping the start of utterances.
 DEM_GIAY = 0.3
 
-#: Cờ bắt buộc cho ffmpeg đọc ống dẫn theo luồng: thiếu chúng, ffmpeg gom tiếng để
-#: dò định dạng rồi mới nhả — đo 24/09/2026: 2,5 giây vào mà 0 byte ra.
+#: Required ffmpeg flags for streaming from a pipe: without them, ffmpeg buffers audio to
+#: probe the format before emitting output — measured 2026-09-24: 2.5 s in, 0 bytes out.
 _FFMPEG_TRUC_TIEP = "-probesize 32 -analyzeduration 0 -fflags nobuffer"
 
 
 def _bang_alaw() -> list[int]:
-    """G.711 A-law → PCM16 (đúng ``alaw2linear`` bản mẫu ITU; khớp ffmpeg 256/256 mã)."""
+    """G.711 A-law -> PCM16 (exact ITU reference ``alaw2linear``; matches ffmpeg on 256/256 codes)."""
     bang = []
     for a in range(256):
         a ^= 0x55
@@ -72,15 +72,22 @@ def alaw_to_pcm(b: bytes) -> bytes:
 
 
 class Intercom:
-    """Một phiên bộ đàm: nhận PCM16 ``tan_so`` Hz, mở loa khi có tiếng, đóng khi im."""
+    """One intercom session: accepts PCM16 at ``tan_so`` Hz, opens speaker on speech, closes on silence."""
 
     def __init__(self, hass: HomeAssistant, speaker: "Speaker", tan_so: int = TAN_SO) -> None:
         self.hass, self.speaker, self.tan_so = hass, speaker, tan_so
-        self.seconds = 0.0            # tổng số giây đã phát ra loa
+        self.seconds = 0.0            # total seconds played to the speaker
         self._hang: asyncio.Queue[bytes | None] | None = None
         self._viec: list[asyncio.Task] = []
-        self._dem: list[tuple[float, bytes]] = []     # (lúc tới, PCM) ngay trước tiếng người
+        self._dem: list[tuple[float, bytes]] = []     # (arrival_time, PCM) immediately before speech
         self._im = 0.0
+        self._priority_open = False
+
+    async def async_open(self) -> None:
+        begin = getattr(self.speaker, "async_begin_intercom", None)
+        if begin is not None and not self._priority_open:
+            await begin()
+            self._priority_open = True
 
     async def _nguon(self, hang: asyncio.Queue) -> AsyncIterator[tuple[float, bytes]]:
         while (khuc := await hang.get()) is not None:
@@ -90,9 +97,9 @@ class Intercom:
         try:
             self.seconds += await self.speaker.async_play_pcm(self._nguon(hang), self.tan_so,
                                                               song=True)
-        except Exception as exc:  # noqa: BLE001 — loa hỏng một lượt không được giết cả phiên
-            _LOGGER.warning("intercom: cannot play to camera: %s", exc)
-            # Nguồn còn đang đợi thì rút cạn để khỏi treo người đẩy.
+        except Exception as exc:  # noqa: BLE001 — a single failed turn must not kill the whole session
+            log_exception(_LOGGER, "Human intercom playback failed", exc)
+            # Drain queued chunks so the producer does not stall.
             while not hang.empty():
                 hang.get_nowait()
 
@@ -111,7 +118,7 @@ class Intercom:
                 return
             self._hang = asyncio.Queue(maxsize=NOI_QUEUE_TOI_DA_KHUC)
             self._viec.append(self.hass.async_create_task(self._phat(self._hang)))
-            for muc in self._dem:                   # đệm đầu câu giữ đúng lúc tới của nó
+            for muc in self._dem:                   # pre-speech buffer preserves original arrival timestamps
                 day_bo_cu_nhat(self._hang, muc)
             self._dem = []
         day_bo_cu_nhat(self._hang, (luc, pcm))
@@ -119,20 +126,25 @@ class Intercom:
             self.stop_talking()
 
     def stop_talking(self) -> None:
-        """Đóng kênh nói (camera nghe lại được). Nói tiếp thì mở lại."""
+        """Close the talk channel so the camera mic resumes; reopens automatically when speech resumes."""
         if self._hang is not None:
             day_bo_cu_nhat(self._hang, None)
             self._hang = None
         self._dem, self._im = [], 0.0
 
     async def async_close(self) -> None:
-        self.stop_talking()
-        if self._viec:
-            await asyncio.gather(*self._viec)
+        try:
+            self.stop_talking()
+            if self._viec:
+                await asyncio.gather(*self._viec)
+        finally:
+            if self._priority_open:
+                self._priority_open = False
+                self.speaker.end_intercom()
 
 
 class IntercomView(HomeAssistantView):
-    """go2rtc POST luồng A-law 8 kHz vào đây (khoá riêng từng camera trong URL)."""
+    """go2rtc POSTs an 8 kHz A-law stream here (authenticated via per-camera URL key)."""
 
     url = "/api/dahua_talk/intercom/{entry_id}"
     name = "api:dahua_talk:intercom"
@@ -149,6 +161,7 @@ class IntercomView(HomeAssistantView):
         phien = Intercom(hass, entry.runtime_data.speaker)
         _LOGGER.debug("intercom %s: open", entry.title)
         try:
+            await phien.async_open()
             while khuc := await request.content.readany():
                 phien.feed(alaw_to_pcm(khuc))
         finally:
@@ -161,22 +174,22 @@ CONF_INTERCOM_KEY = "intercom_key"
 
 
 def go2rtc_source(hass: HomeAssistant, entry_id: str, key: str, ha_url: str = "") -> str:
-    """Dòng nguồn dán vào go2rtc.yaml (cuối danh sách nguồn của luồng camera).
+    """Source line to paste into go2rtc.yaml (at the end of the camera stream's sources list).
 
-    ``ha_url`` = địa chỉ HA mà MÁY CHẠY go2rtc gọi tới được. Bỏ trống thì dùng
-    ``127.0.0.1`` — chỉ đúng khi go2rtc dùng chung mạng với HA (add-on go2rtc của HA
-    OS, hoặc cả hai container ``network_mode: host`` trên cùng máy). go2rtc ở máy/VM
-    khác, trong Frigate, hay container mạng bridge thì phải truyền địa chỉ LAN của HA.
+    ``ha_url`` = HA address reachable from the host running go2rtc. Leave empty to use
+    ``127.0.0.1`` — valid only when go2rtc shares HA's network (HA OS go2rtc add-on, or
+    both containers on ``network_mode: host`` on the same machine). If go2rtc runs on another
+    machine/VM, inside Frigate, or on a bridge network, pass HA's LAN address.
 
-    go2rtc tách lệnh exec theo dấu cách và tham số theo '#': URL không được chứa hai
-    ký tự ấy (khoá là token_urlsafe — không có).
+    go2rtc splits exec commands on spaces and options on '#': the URL must not contain either
+    character (the key is generated via token_urlsafe, so it never does).
     """
     goc = (ha_url or "").strip().rstrip("/")
     if not goc:
         http = getattr(hass, "http", None)
         cong = getattr(http, "server_port", None) or 8123
-        # HA bật SSL trên cổng của nó thì phải gọi https (ffmpeg mặc định không kiểm
-        # chứng chỉ, nên chứng chỉ cấp cho tên miền vẫn dùng được với 127.0.0.1).
+        # If HA serves SSL on its port, call https (ffmpeg skips certificate verification
+        # by default, so domain-issued certificates still work against 127.0.0.1).
         kieu = "https" if getattr(http, "ssl_certificate", None) else "http"
         goc = f"{kieu}://127.0.0.1:{cong}"
     url = f"{goc}/api/dahua_talk/intercom/{entry_id}?k={key}"

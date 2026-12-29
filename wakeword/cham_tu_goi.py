@@ -1,6 +1,6 @@
-"""Chấm mô hình từ gọi .tflite bằng pyopen_wakeword — đúng thư viện wyoming-openwakeword 2.x dùng.
+"""Score a .tflite wake-word model with pyopen_wakeword — the exact library used by wyoming-openwakeword 2.x.
 
-    python cham_tu_goi.py tro_ly.tflite ban_ghi.wav [ban_ghi_2.pcm ...]
+    python cham_tu_goi.py model.tflite recording.wav [recording_2.pcm ...]
 """
 import sys, wave, numpy as np
 from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures

@@ -1,4 +1,4 @@
-"""Bộ đàm trong HA: go2rtc POST A-law 8 kHz → loa camera, không cần dịch vụ ngoài."""
+"""In-HA intercom: go2rtc POSTs 8 kHz A-law -> camera speaker without external services."""
 
 import asyncio
 import math
@@ -25,7 +25,7 @@ def _im(giay: float) -> bytes:
 
 
 def _alaw(pcm: bytes) -> bytes:
-    """Mã hoá bằng tra ngược bảng giải — đủ cho đo mức."""
+    """Encode by inverse lookup on the decode table — sufficient for RMS level tests."""
     import bisect
     goc = sorted(range(256), key=lambda a: intercom._ALAW[a])
     gt = [intercom._ALAW[a] for a in goc]
@@ -57,22 +57,22 @@ def _day(ic, pcm, khuc=320):
 
 
 def test_giai_alaw_dung_moc_itu():
-    # 0xD5 / 0x55 là hai mã gần 0 nhất (+8 / -8) trong bảng G.711 A-law.
+    # 0xD5 / 0x55 are the two G.711 A-law codes nearest to zero (+8 / -8).
     assert struct.unpack("<2h", intercom.alaw_to_pcm(bytes([0xD5, 0x55]))) == (8, -8)
 
 
 async def test_im_khong_mo_loa_co_tieng_thi_mo_im_thi_dong(hass):
     loa = LoaGia()
     ic = intercom.Intercom(hass, loa)
-    _day(ic, _im(2) + _song(1.0, -60))           # mic tắt / phòng yên
+    _day(ic, _im(2) + _song(1.0, -60))           # muted mic / quiet room
     await asyncio.sleep(0)
     assert loa.phien == [] and not ic._viec
-    _day(ic, _song(1.0, -20))                    # nói
-    _day(ic, _im(intercom.IM_GIAY + 0.1))        # im đủ lâu → đóng để nghe bên kia
-    _day(ic, _song(0.5, -20))                    # câu sau → phiên mới
+    _day(ic, _song(1.0, -20))                    # speaking
+    _day(ic, _im(intercom.IM_GIAY + 0.1))        # silent long enough -> close so remote side is heard
+    _day(ic, _song(0.5, -20))                    # next utterance -> opens a new session
     await ic.async_close()
     assert len(loa.phien) == 2
-    # Giữ ~0,3 s trước tiếng: âm đầu câu không mất.
+    # Preserves ~0.3 s pre-speech buffer so leading syllables are not clipped.
     assert len(loa.phien[0]) >= int((1.0 + intercom.DEM_GIAY - 0.05) * 16000)
 
 
@@ -97,7 +97,7 @@ async def test_khoa_sinh_mot_lan_va_giu_nguyen(hass):
     assert len(khoa) >= 24
     await hass.config_entries.async_reload(muc.entry_id)
     await hass.async_block_till_done()
-    assert muc.data[intercom.CONF_INTERCOM_KEY] == khoa   # dòng đã dán vào go2rtc vẫn đúng
+    assert muc.data[intercom.CONF_INTERCOM_KEY] == khoa   # line pasted in go2rtc stays valid
 
 
 async def test_dich_vu_tra_dong_go2rtc(hass):
@@ -110,7 +110,7 @@ async def test_dich_vu_tra_dong_go2rtc(hass):
                                         blocking=True, return_response=True)
     nguon = kq["source"]
     assert nguon.startswith("exec:ffmpeg ") and nguon.endswith("#backchannel=1#audio=alaw/8000")
-    assert "-probesize 32 -analyzeduration 0 -fflags nobuffer" in nguon   # trực tiếp, không gom
+    assert "-probesize 32 -analyzeduration 0 -fflags nobuffer" in nguon   # direct streaming, no buffering
     url = next(t for t in nguon.split("#")[0].split() if t.startswith("http"))
     assert f"/api/dahua_talk/intercom/{muc.entry_id}?k={muc.data[intercom.CONF_INTERCOM_KEY]}" in url
     assert url.startswith("http://127.0.0.1:")
@@ -135,7 +135,7 @@ async def test_post_khoa_sai_bi_chan_khoa_dung_thi_phat(hass, hass_client_no_aut
 
 
 async def test_ha_url_cho_go2rtc_o_may_khac(hass):
-    """Proxmox / Frigate / container mạng bridge: go2rtc không gọi được 127.0.0.1 của HA."""
+    """Proxmox / Frigate / bridge-networked container: go2rtc cannot reach HA's 127.0.0.1."""
     import pytest
     import voluptuous as vol
 

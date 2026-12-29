@@ -1,5 +1,5 @@
-"""Loa camera khai lý do idle (``idle_reason``) để tích hợp phát nhạc (YouTube) phân biệt hết bài / Stop / bị bài mới thay / lỗi,
-thay vì đoán bằng thời lượng bài (chủ máy 28/10/2026: «Stop hay không thì lấy event hoặc trigger là được mà nhỉ»)."""
+"""Camera speaker reports ``idle_reason`` so music integrations (e.g. YouTube) distinguish natural
+track completion, user Stop, replacement by a new track, and playback error instead of guessing by duration."""
 
 import asyncio
 from unittest import mock
@@ -81,7 +81,7 @@ async def test_phat_bai_moi_de_len_bai_cu_thi_bao_interrupted(hass):
 
     with mock.patch.object(muc.runtime_data.speaker, "async_play_url", side_effect=phat_mai):
         await _phat(hass, mp)
-        await _phat(hass, mp)                               # bài mới thay bài đang phát
+        await _phat(hass, mp)                               # new track replaces the active one
         await hass.services.async_call("media_player", "media_stop", {"entity_id": mp}, blocking=True)
         await hass.async_block_till_done()
     assert cac_lan_idle[0] == "interrupted", cac_lan_idle

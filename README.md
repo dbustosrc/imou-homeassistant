@@ -1,232 +1,231 @@
-# Assist Camera — loa, bộ đàm, vệ tinh Assist cho camera Imou / Dahua / EZVIZ / ONVIF
+# Assist Camera — Speaker, Intercom, and Assist Satellite for Imou / Dahua / EZVIZ / ONVIF Cameras
 
-[![Mở kho này trong HACS của bạn.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=TriTue2011&repository=imou-homeassistant&category=integration)
+Reolink users can opt into [Baichuan admission with RTSP playback](docs/REOLINK-HYBRID.md).
+It uses the Reolink SDK version supplied by Home Assistant and yields on a busy
+speaker before each automated turn, without an experimental audio library.
 
-Biến mic và loa camera thành **loa**, **bộ đàm** (nói qua camera bằng mic điện thoại) và
-**vệ tinh Assist** ngay trong Home Assistant — không cần add-on, không qua đám mây.
+### Reolink PCMU backchannel profile
 
-> Camera **EZVIZ / Hikvision / ONVIF có loa**: xem thêm **[README_EZVIZ.md](README_EZVIZ.md)**.
+For firmware advertising an 8 kHz PCMU backchannel, choose **Reolink PCMU (1024-byte frames)** in the ONVIF setup or **Reconfigure** form. This sends full 1024-byte frames with increasing RTP timestamps, interruptible pacing, and at most 127.875 ms of final silence padding. It rejects a PCMA-only backchannel. Existing entries retain **Generic RTSP** until explicitly changed.
 
-Mỗi camera sinh ra:
+Model and firmware differences require a listening test. `finished` means local playback completed; it does not prove the device emitted sound. The speaker's `playback_diagnostics` attribute reports PCM bytes, RTP packets/payload/padding, the RTSP profile, and safe decoder failure codes. Invalid or empty sources report `idle_reason: error`; the talk channel opens only after PCM exists. No signed source URL, raw decoder stderr, or credentials are included.
 
-| Thực thể | Làm gì |
+Turn your camera's microphone and speaker into a **speaker**, **two-way intercom** (speak through the camera using your phone's mic), and **native Assist satellite** directly inside Home Assistant — no add-ons, no cloud required.
+
+> Fork of [TriTue2011/imou-homeassistant](https://github.com/TriTue2011/imou-homeassistant) (`v0.9.6`) with cooperative audio cancellation, on-demand microphone mode, progressive TTS and generic one-turn Assist actions. Application policy belongs to Home Assistant automations.
+>
+> **EZVIZ / Hikvision / ONVIF cameras with a speaker:** see **[README_EZVIZ.md](README_EZVIZ.md)**.
+
+Each configured camera creates:
+
+| Entity | Purpose |
 |---|---|
-| `media_player.<camera>_speaker` | `tts.speak`, `media_player.play_media` ra loa camera; nhạc phát nền, có `media_stop`, âm lượng từng camera (50% = tiếng gốc) |
-| `assist_satellite.<camera>` | Nghe mic camera, chạy pipeline Assist, trả lời ra loa; `announce` / `start_conversation` |
-| `number.<camera>_microphone_gain` | Tăng mic 0–30 dB (bắt đầu **0 dB**) |
-| `switch.<camera>_wake_sound` | Kêu "ting" khi bắt được từ gọi |
-| `switch.<camera>_mute_microphone` | Tắt nghe (loa, bộ đàm vẫn chạy) |
-| `select.<camera>_assistant` / `_finished_speaking_detection` | Chọn pipeline / độ nhạy "nói xong" |
+| `media_player.<camera>_speaker` | `tts.speak` and `media_player.play_media` to the camera speaker; background music with `media_stop`, `pause`/`play`/`seek`, per-camera volume (50% = original camera level), queued `announce=true` playback with explicit cancellation, and inhibition awareness |
+| `assist_satellite.<camera>` | Reads live microphone audio, runs native Assist and plays replies; supports announcements, progressive WAV TTS and explicit single-turn audio sessions |
+| `number.<camera>_microphone_gain` | Software mic gain 0–30 dB (start at **0 dB**) |
+| `number.<camera>_mute_after_speaking` | Post-speech mic mute window (seconds) to prevent self-echo |
+| `switch.<camera>_wake_sound` | Plays a short two-tone chime when the wake word is detected |
+| `switch.<camera>_mute_microphone` | Mutes microphone listening (speaker and intercom keep working) |
+| `switch.<camera>_on_demand_microphone_mode` | Keeps mic FFmpeg closed while idle; opens capture only during explicit sessions |
+| `switch.<camera>_auto_resume_playback` | Auto-resumes long background playback on talk-channel drop; disable for doorbell/concierge use |
+| `select.<camera>_assistant` / `_finished_speaking_detection` | Selects Assist pipeline and VAD sensitivity |
 
-Và dịch vụ `dahua_talk.get_intercom_source` — trả dòng go2rtc cho bộ đàm.
+Domain actions (`dahua_talk`):
+- `dahua_talk.get_intercom_source` — returns the `go2rtc` stream line for two-way intercom.
+- `dahua_talk.abort_session` — immediately aborts active audio/TTS/announcements/mic capture and optionally activates a bounded inhibition window (`v0.10.0`).
+- `dahua_talk.release_inhibit` / `dahua_talk.restore_inhibit` — clears or restores a persisted UTC inhibition deadline (`v0.10.0`).
+- `dahua_talk.begin_audio_session` — acquires a generation-fenced, cancellable audio lease.
+- `dahua_talk.listen_and_respond` — runs one native Assist STT/intent/TTS turn using the caller's optional conversation ID and returns raw STT/intent output.
+- `dahua_talk.end_audio_session` — releases the caller's current lease. Stale callers cannot release another session.
 
-**Mục lục:** [Cài đặt](#cài-đặt) · [Chỉnh camera Imou](#chỉnh-camera-imou) ·
-[Loa](#loa-và-automation) · [Vệ tinh Assist](#vệ-tinh-assist) · [Bộ đàm](#bộ-đàm) ·
-[Nói từ xa (4G)](#nói-từ-xa-4g) · [Bảo mật](#bảo-mật) · [Sự cố](#sự-cố-thường-gặp)
+Since `v0.13.0`, automations and their selected conversation tool provider own visitor identity, presence interpretation, greeting/farewell clips, silence follow-ups, turn limits, visit-to-conversation mapping, transcripts, summaries, To-Do persistence and notifications. The integration does not save microphone recordings or visit transcripts. Home Assistant retains its native conversation lifetime; the integration does not replace Core's memory policy. The former `start_visit_conversation` and `notify_message` actions have been removed; migrate consumers to the generic audio actions before enabling them. Generic lifecycle events contain opaque `correlation_id`, `session_id` and originating `audio_generation` fields; the integration does not interpret the correlation ID as a visitor identity.
+
+Since `v0.14.1`, each entry restores its own technical inhibition deadline from native Home Assistant storage before audio entities are loaded. On-demand mode works without an external coordinator; switching microphone mode never clears a human-takeover window. The optional restore/release actions remain available for coordinating automations. Unreadable inhibition metadata prevents entry setup and logs the original error rather than admitting automated audio. No visitor data, recordings or transcripts are stored here.
+
+Progressive WAV replies have a 90-second overall budget and a separate 30-second wait for the next producer chunk. Time spent playing a chunk does not count as producer inactivity. Concurrent media-player announcements queue in order; human abort invalidates waiting generations. Empty live-intercom sessions end normally, while empty files/TTS remain errors. Optional background-music resume can recover a decoder read timeout after valid PCM and at least five seconds of playback; it does not retry an invalid source or a busy/unknown Reolink channel.
+
+**Contents:** [Installation](#installation) · [Imou Camera Setup](#imou-camera-setup) · [Speaker & Automations](#speaker--automations) · [Assist Satellite](#assist-satellite) · [Intercom](#intercom) · [Remote Talk (4G / Cellular)](#remote-talk-4g--cellular) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
 ---
 
-## Cài đặt
+## Installation
 
-**HACS:** ⋮ → Custom repositories → `https://github.com/TriTue2011/imou-homeassistant`, loại
-**Integration** → tải **Assist Camera** → khởi động lại HA. (Chép tay: thư mục
-`custom_components/dahua_talk` vào `/config/custom_components/`.)
+**Home Assistant Marketplace / HACS:** Add custom repository `https://github.com/dbustosrc/imou-homeassistant` (category **Integration**) → install **Assist Camera** → restart Home Assistant. (Manual install: copy `custom_components/dahua_talk` into `/config/custom_components/`.)
 
-Rồi: Cài đặt → Thiết bị & dịch vụ → Thêm tích hợp → **Assist Camera**, mỗi camera một lần,
-chọn loại:
+Then go to **Settings → Devices & services → Add integration → Assist Camera** once per camera and choose the camera type:
 
-| Loại | Điền |
+| Type | Required fields |
 |---|---|
-| **Imou / Dahua** | Tên, IP, tài khoản (`admin`), mật khẩu (mã an toàn trên tem), URL tiếng mic |
-| **EZVIZ** | Tên, IP, **mã xác minh** — xem [README_EZVIZ.md](README_EZVIZ.md) |
-| **Hikvision / ONVIF khác** | Tên, IP, cổng RTSP, đường dẫn luồng, tài khoản, mật khẩu, URL tiếng mic |
+| **Imou / Dahua** | Name, IP, username (`admin`), password (safety code on the label), optional mic URL |
+| **EZVIZ** | Name, IP, **verification code** — see [README_EZVIZ.md](README_EZVIZ.md) |
+| **Hikvision / other ONVIF** | Name, IP, RTSP port, stream path, username, password, optional mic URL |
 
-- **URL tiếng mic** — không bắt buộc. Có go2rtc:
-  `http://IP_GO2RTC:1984/api/stream.mp4?src=TEN_LUONG_PHU&video=none&audio=all`, hoặc URL RTSP
-  luồng phụ. **Bỏ trống** nếu chỉ cần loa + bộ đàm, hoặc HA chưa có pipeline Assist đủ
-  **từ gọi + STT + TTS**.
-- Imou nói qua cổng **8086** (AAC 16 kHz), tự lùi về **37777** (8 kHz) nếu camera không mở
-  8086. HA phải tới được hai cổng này (cùng LAN là đủ).
-- Sửa IP / mật khẩu sau này: ⋮ cạnh camera → **Cấu hình lại** (khoá bộ đàm giữ nguyên).
+- **Mic audio URL** — optional. With `go2rtc`:
+  `http://GO2RTC_IP:1984/api/stream.mp4?src=SUBSTREAM_NAME&video=none&audio=all`, or the camera's sub-stream RTSP URL. **Leave empty** if you only need speaker + intercom, or if Home Assistant does not yet have a full Assist pipeline (**wake word + STT + TTS**).
+- Imou cameras talk over port **8086** (16 kHz AAC) and automatically fall back to port **37777** (8 kHz PCM) if 8086 is unavailable. Home Assistant must be able to reach those ports on the LAN.
+- To change IP, credentials, or mic URL later: click **⋮ → Reconfigure** next to the camera (the intercom key is preserved).
 
-## Chỉnh camera Imou
+## Imou Camera Setup
 
-Bằng **SmartPSS** (Device CFG → camera):
+In **SmartPSS** (Device CFG → camera):
 
-- **Luồng chính H.264** (trình duyệt xem H.265 rất kém), **tắt Smart Codec / H.264+**.
-- **Bật audio AAC ở cả luồng chính và luồng phụ** — mic cho Assist đọc từ luồng phụ.
-- **Tắt Noise Filter** — đo thật: bật thì camera cắt tiếng về 0 trong 35–94% thời gian, từ
-  gọi và nhận giọng hỏng.
-- **IP tĩnh** (hoặc giữ chỗ DHCP). Âm lượng loa chỉ chỉnh được ở camera.
-- Sai mật khẩu vài lần là camera khoá đăng nhập một lúc — tích hợp chỉ thử một lần mỗi lần bấm.
+- **Main stream H.264** (browsers handle H.265 poorly); **disable Smart Codec / H.264+**.
+- **Enable AAC audio on both main and sub streams** — the Assist satellite reads the microphone from the sub stream.
+- **Disable Noise Filter** — real measurements show that enabling it zeroes out audio 35–94% of the time, breaking wake word detection and STT.
+- Assign a **static IP** (or DHCP reservation). Hardware speaker volume is controlled on the camera itself (in addition to the software gain slider in HA).
+- Multiple failed logins temporarily lock the camera — the integration attempts authentication only once per action.
 
-## Loa và automation
+## Speaker & Automations
 
 ```yaml
 action: tts.speak
 target: {entity_id: tts.piper}
 data:
-  media_player_entity_id: media_player.cam_cua_speaker
-  message: "Có người ở cửa"
+  media_player_entity_id: media_player.front_door_speaker
+  message: "Someone is at the front door"
 ---
-action: assist_satellite.announce          # chờ phát xong mới chạy tiếp
-target: {entity_id: assist_satellite.cam_cua}
-data: {message: "Cửa trước vừa mở", preannounce: false}
+action: assist_satellite.announce          # waits until playback completes
+target: {entity_id: assist_satellite.front_door}
+data: {message: "The front door was just opened", preannounce: false}
 ```
 
-Loa, thông báo, trả lời Assist và bộ đàm dùng chung một phiên: cái nào tới trước phát trước.
+Speaker playback, announcements, Assist replies, and intercom share a single talk session per camera (serialized by `asyncio.Lock`).
 
-## Vệ tinh Assist
+## Assist Satellite
 
-- **Từ gọi** do pipeline quyết (Cài đặt → Trợ lý giọng nói), chọn pipeline ở
-  `select.<camera>_assistant`. Từ gọi tiếng Việt **«Trợ lý»**: [wakeword/](wakeword/README.md) —
-  `okay_nabu` (giọng Anh) hay trượt với giọng Việt qua mic camera.
-- **Tăng mic bắt đầu ở 0 dB**, chỉ tăng khi ngồi xa không bắt được (+12…+18 dB). Tăng quá tay
-  tiếng vỡ, từ gọi trượt nhiều hơn.
-- ⚠️ **Đừng cho nghe ở camera hướng ra ngoài** — người ngoài nói từ gọi là ra lệnh được cho
-  nhà bạn. Camera ngoài chỉ dùng loa + bộ đàm.
+- **Wake word** is configured on the selected Assist pipeline (**Settings → Voice assistants**) via `select.<camera>_assistant`. For a Vietnamese wake word («Trợ lý»), see [wakeword/README.md](wakeword/README.md).
+- **On-demand mode:** turn on `switch.<camera>_on_demand_microphone_mode` so microphone FFmpeg stays closed while idle and opens only during an explicit `dahua_talk.listen_and_respond` call. Microphone audio is streamed to Assist, not recorded to a file.
+- **Microphone gain starts at 0 dB**; increase gradually (+12 to +18 dB) only when distant speech fails to register. Excessive gain clips close speech and degrades detection.
+- ⚠️ **Do not leave continuous wake-word listening active on outdoor-facing cameras** — passersby could speak the wake word and issue home commands. Use speaker-only, intercom, or on-demand mode with a tool-free conversation agent (`llm_hass_api: []`).
 
 ---
 
-## Bộ đàm
+## Intercom
 
-Mở thẻ camera trên điện thoại: nghe tiếng camera, bấm 🎙️ để nói — giọng bạn ra loa camera.
+Open the camera card on your phone: listen to the camera, tap 🎙️ to speak — your voice plays through the camera speaker.
 
 ```
-Điện thoại (thẻ WebRTC Camera) ──WebRTC 8555, Opus──► go2rtc
-go2rtc ──kênh ngược RTSP, nguyên gói Opus──► HA cổng 8557 (tích hợp tự mở)
-HA ──AAC 16 kHz──► loa camera (Imou 8086 / EZVIZ HCNetSDK 8000)
+Phone (WebRTC Camera card) ──WebRTC 8555, Opus──► go2rtc
+go2rtc ──RTSP backchannel, raw Opus packets──► HA port 8557 (built-in server)
+HA ──16 kHz AAC / 8 kHz G.711──► camera speaker (Imou 8086 / EZVIZ HCNetSDK 8000 / RTSP 554)
 ```
 
-**Cần:** go2rtc ≥ 1.9.10, thẻ [WebRTC Camera](https://github.com/AlexxIT/WebRTC), HA mở bằng
-**https** (trình duyệt chỉ cho mic trên https).
+**Requirements:** `go2rtc ≥ 1.9.10`, [WebRTC Camera](https://github.com/AlexxIT/WebRTC) card, and Home Assistant accessed over **HTTPS** (browsers require HTTPS for microphone access).
 
-### 1. Lấy dòng go2rtc
+### 1. Get the `go2rtc` source line
 
-Công cụ nhà phát triển → Hành động:
+In **Developer Tools → Actions**:
 
 ```yaml
 action: dahua_talk.get_intercom_source
 data:
-  entity_id: media_player.cam_cua_speaker
-  # ha_url: http://192.168.1.10:8123    # chỉ khi go2rtc KHÔNG chạy chung máy/mạng với HA
+  entity_id: media_player.front_door_speaker
+  # ha_url: http://192.168.1.10:8123    # only when go2rtc is NOT on the same host/network as HA
 ```
 
-Chép dòng `source`: `rtsp://127.0.0.1:8557/<mã camera>/<khoá>#backchannel=1`.
+Copy the returned `source` line: `rtsp://127.0.0.1:8557/<camera_id>/<key>#backchannel=1`.
 
-- `ha_url`: **bỏ trống** nếu go2rtc là add-on HA OS, do tích hợp WebRTC Camera tự chạy, hoặc
-  container `network_mode: host` cùng máy. go2rtc ở máy/VM khác, container mạng bridge, hay
-  trong Frigate: điền **IP LAN của HA** — máy đó phải gọi được cổng **8557** của HA.
-- Giữ `#backchannel=1` (thiếu là go2rtc tắt kênh ngược).
-- `exec_source` trong kết quả là dòng `exec:` kiểu cũ (8 kHz) — chỉ dùng khi go2rtc không gọi
-  tới được cổng 8557. Đang dùng dòng `exec:` cũ thì thay bằng dòng `rtsp://` (rõ hơn hẳn).
+- Leave `ha_url` **empty** if `go2rtc` runs as a HA OS add-on, inside the WebRTC Camera integration, or in a `network_mode: host` container on the same machine. If `go2rtc` runs on another host/VM, bridged container, or inside Frigate, set `ha_url` to **HA's LAN IP** and ensure port **8557** is reachable.
+- Keep `#backchannel=1` (omitting it disables the backchannel in `go2rtc`).
+- `exec_source` provides the legacy 8 kHz `exec:` line when `go2rtc` cannot reach port 8557. Prefer `rtsp://` whenever possible for much clearer 16 kHz audio.
 
-### 2. Thêm vào go2rtc
+### 2. Add it to `go2rtc`
 
-Dán vào **cuối** danh sách nguồn của luồng camera:
+Append the line at the **end** of the camera stream's sources:
 
 ```yaml
 streams:
-  cam_cua:
-    - rtsp://admin:MATKHAU@192.168.1.64:554/cam/realmonitor?channel=1&subtype=0
-    - ffmpeg:cam_cua#audio=opus        # tiếng camera cho WebRTC
-    - "rtsp://127.0.0.1:8557/<mã camera>/<khoá>#backchannel=1"
+  front_door:
+    - rtsp://admin:PASSWORD@192.168.1.64:554/cam/realmonitor?channel=1&subtype=0
+    - ffmpeg:front_door#audio=opus      # camera audio for WebRTC
+    - "rtsp://127.0.0.1:8557/<camera_id>/<key>#backchannel=1"
 ```
 
-Mỗi luồng chỉ **một** dòng bộ đàm. Khởi động lại go2rtc.
+Use only **one** intercom line per stream, then restart `go2rtc`.
 
-Kiểm (từ máy chạy go2rtc):
-`printf 'DESCRIBE rtsp://IP_HA:8557/<mã>/<khoá> RTSP/1.0\r\nCSeq: 1\r\n\r\n' | nc IP_HA 8557`
-→ phải ra `200 OK` kèm `opus/48000/2`. `404` là sai khoá; không nối được là sai IP / tường lửa.
+Verify from the `go2rtc` host:
+```bash
+printf 'DESCRIBE rtsp://HA_IP:8557/<camera_id>/<key> RTSP/1.0\r\nCSeq: 1\r\n\r\n' | nc HA_IP 8557
+```
+Expected response: `200 OK` including `opus/48000/2`. `404` means wrong key; connection refused means wrong IP or firewall.
 
-### 3. Thẻ WebRTC Camera
+### 3. WebRTC Camera Card
 
 ```yaml
 type: custom:webrtc-camera
 ui: true
 streams:
-  - url: cam_cua
+  - url: front_door
     name: 🔇
     media: video,audio
-  - url: cam_cua
+  - url: front_door
     name: 🎙️
     media: video,audio,microphone
 ```
 
-Bấm tên ở góc dưới để đổi 🔇 ↔ 🎙️. Chỉ camera có dòng bộ đàm mới cần mục 🎙️. Điện thoại phải
-cho app HA / trình duyệt quyền **Micro**.
+Tap the stream label in the corner to toggle 🔇 ↔ 🎙️. Make sure the HA Companion App / browser has **Microphone** permission.
 
-### Dùng thế nào
+### Usage Notes
 
-- **Luân phiên như bộ đàm:** camera **tắt mic lúc loa phát**, nên loa chỉ mở khi có tiếng người
-  và đóng sau **1,5 giây im** — nói xong ngừng, rồi nghe bên kia.
-- Tiếng ra loa sau ~0,1–0,4 giây; khi phải chờ mở kênh, tích hợp bỏ bớt khoảng lặng để đuổi kịp.
-- **EZVIZ / Hikvision (HCNetSDK):** nghỉ giữa câu 1,5–3,5 giây thì câu sau trễ ~1,2 giây — camera
-  cần chừng đó mới mở lại kênh vừa đóng. Nói liền, hoặc nghỉ hẳn hơn 3,5 giây, thì không bị.
+- **Half-duplex push-to-talk behavior:** cameras **mute their own microphone while their speaker is active**, so the talk channel opens only when voice is detected and closes after **1.5 s of silence** — finish speaking, pause, and listen to the reply.
+- Typical audio latency is ~0.1–0.4 s; when waiting for the camera to open the channel, delayed silence frames are dropped so live voice catches up.
+- **EZVIZ / Hikvision (HCNetSDK):** pausing 1.5–3.5 s between sentences adds ~1.2 s delay to the next sentence while the camera releases the previous talk session. Speak continuously or pause >3.5 s to avoid this.
 
 ---
 
-## Nói từ xa (4G)
+## Remote Talk (4G / Cellular)
 
-**Trong nhà không cần làm gì.** Ở ngoài, không làm gì thì thẻ vẫn xem, nghe được (sau ~30 giây
-tụt về MSE) nhưng **không có mic**. Để có mic, chọn một cách:
+**Nothing extra is needed on local Wi-Fi.** Away from home, the card still falls back to MSE for video/audio after ~30 s, but **microphone talkback requires WebRTC**. Choose one option:
 
-1. **Mở cổng 8555/TCP** trên router về máy chạy go2rtc, và trong `go2rtc.yaml`:
+1. **Forward TCP port 8555** on your router to the `go2rtc` host, and configure `go2rtc.yaml`:
    ```yaml
    webrtc:
      listen: ":8555/tcp"
      candidates:
        - stun:8555
    ```
-   Chỉ chạy khi router có **IP công khai thật** (không CGNAT) và máy go2rtc **không bị router
-   đẩy ra internet qua VPN** (nếu có: cho riêng máy đó đi thẳng, vd MikroTik
-   `/ip firewall mangle add chain=prerouting src-address=IP_GO2RTC dst-address=!MANG_NHA/24 action=accept place-before=0`).
-   Mạng nhà `172.16–31.x.x` mà máy có card Tailscale/VPN: thêm `filters: ips: [IP_LAN_GO2RTC]`
-   vào `webrtc:` (go2rtc tưởng dải đó là Docker và bỏ qua IP LAN của chính nó).
-   Kiểm cổng **từ ngoài**: check-host.net → `IP_WAN:8555`.
-2. **Không mở cổng — ngrok** (có sẵn trong go2rtc, gói miễn phí):
-   `ngrok: {command: ngrok tcp 8555 --authtoken <token>}` — go2rtc tự dùng địa chỉ ngrok.
-3. **Không mở cổng — TURN**: `webrtc: ice_servers:` trỏ tới máy chủ TURN (coturn trên VPS,
-   Cloudflare Realtime TURN…).
-4. **VPN về nhà** (WireGuard, Tailscale): bật VPN trên điện thoại là như ở trong nhà.
+   Requires a **real public IP** (no CGNAT) and direct WAN egress for the `go2rtc` host (not routed through an outbound VPN; on `172.16–31.x.x` LANs with Tailscale/VPN interfaces, add `filters: ips: [GO2RTC_LAN_IP]` under `webrtc:`).
+2. **No port forwarding — ngrok** (built into `go2rtc`):
+   `ngrok: {command: ngrok tcp 8555 --authtoken <token>}`
+3. **No port forwarding — TURN:** configure `webrtc: ice_servers:` pointing to a TURN server (self-hosted `coturn`, Cloudflare Realtime TURN, etc.).
+4. **Home VPN (WireGuard / Tailscale):** enable VPN on your phone to behave identically to local LAN.
 
-Cloudflare Tunnel / Nabu Casa chỉ chở trang web HA, **không chở WebRTC của go2rtc**.
-⚠️ Không bao giờ mở **1984** (API go2rtc — lộ mật khẩu camera), **8554**, **8557** ra internet.
+Cloudflare Tunnel and Nabu Casa proxy the HA web UI only; they **do not carry `go2rtc` WebRTC media**.
+⚠️ Never expose ports **1984** (`go2rtc` API — leaks camera credentials), **8554**, or **8557** to the public Internet.
 
 ---
 
-## Bảo mật
+## Security
 
-- **Khoá bộ đàm** (trong dòng go2rtc): ai có chỉ phát được tiếng ra loa **camera ấy**. Đừng dán ra
-  ngoài; lộ thì xoá camera khỏi tích hợp rồi thêm lại (khoá mới).
-- **API go2rtc (1984)** mặc định không mật khẩu và trả URL camera kèm mật khẩu — nên đặt
-  `api: username / password`.
-- Che `admin:…@` và khoá khi dán cấu hình go2rtc đi hỏi.
+- **Intercom key** (embedded in the `go2rtc` source line): anyone holding it can play audio to **that specific camera speaker**. Keep it private; if exposed, remove and re-add the camera to rotate the key.
+- **`go2rtc` API (port 1984)** has no authentication by default and exposes camera RTSP credentials — configure `api: username / password` and keep it LAN-only.
+- Redact `admin:…@` credentials and intercom keys before sharing any configuration logs.
 
-## Sự cố thường gặp
+## Troubleshooting
 
-| Hiện tượng | Cách xử lý |
+| Symptom | Resolution |
 |---|---|
-| Nói không ra loa (ở nhà) | HA phải mở bằng **https**; cho phép Micro; đang ở mục 🎙️ chưa |
-| Nói không ra loa (4G), có hình có tiếng | WebRTC chưa nối — [Nói từ xa](#nói-từ-xa-4g) |
-| Console: `reading 'getUserMedia'` | HA mở bằng `http://` — trình duyệt cấm mic |
-| Dòng `rtsp://…:8557` không chạy | Kiểm bằng `nc` ở [bước 2](#2-thêm-vào-go2rtc); go2rtc ở máy khác thì `ha_url` = IP LAN của HA |
-| `get_intercom_source` trả dòng `exec:` | Cổng 8557 bị chương trình khác chiếm (log HA `intercom RTSP: …`) |
-| go2rtc báo `exec: Stdin already set` | Mở lại thẻ khi phiên cũ chưa đóng — đợi ~10 giây |
-| Nói nhỏ thì loa không phát | Dưới -45 dBFS — nói gần điện thoại hơn |
-| Đang nói thì không nghe bên kia | Bình thường — camera tắt mic lúc loa phát |
-| Từ gọi không bắt / STT mất chữ | Tắt **Noise Filter** của camera; tăng mic dần từ 0 dB |
-| Thêm camera báo sai mật khẩu dù đúng | Camera đang khoá — chờ vài phút, thử **một** lần |
-| Log `Assist pipeline error … retrying` | Pipeline thiếu từ gọi / STT / TTS, hoặc xoá URL tiếng mic |
-| WebRTC không có hình | Luồng H.265 → đổi sang H.264 |
-| TTS vẫn đọc câu cũ sai | `action: tts.clear_cache` |
+| No speaker audio at home | Access HA over **HTTPS**; grant Microphone permission; ensure the 🎙️ stream is active |
+| Video/audio work on 4G, mic does not | WebRTC is not connected — see [Remote Talk (4G / Cellular)](#remote-talk-4g--cellular) |
+| Browser console: `reading 'getUserMedia'` | HA opened over plain `http://` — browsers block mic access |
+| `rtsp://…:8557` fails | Test with `nc` in [step 2](#2-add-it-to-go2rtc); set `ha_url` to HA's LAN IP if `go2rtc` is remote |
+| `get_intercom_source` returns `exec:` | Port 8557 is in use by another process (check HA logs for `intercom RTSP:`) |
+| `go2rtc` logs `exec: Stdin already set` | Card reopened before prior session closed — wait ~10 s |
+| Soft speech does not trigger speaker | Below −45 dBFS threshold — speak closer to the phone |
+| Cannot hear camera while speaking | Expected — cameras mute their mic while their speaker is active |
+| Wake word misses / clipped STT | Disable camera **Noise Filter**; adjust mic gain gradually from 0 dB |
+| Auth error despite correct password | Camera temporarily locked — wait a few minutes and retry **once** |
+| Log `Assist pipeline error … retrying` | Selected pipeline lacks wake word/STT/TTS, or leave mic URL empty |
+| No video in WebRTC | Camera stream uses H.265 — switch to H.264 |
+| Stale TTS cache | Run `action: tts.clear_cache` |
 
-## Phát triển
+## Development
+
+Resource-safety rules are documented in [docs/QUY-TAC-TAI-NGUYEN.md](docs/QUY-TAC-TAI-NGUYEN.md) and enforced via AST checks in `tests/test_quy_tac_tai_nguyen.py`.
 
 ```bash
 pip install pytest-homeassistant-custom-component
 pytest
 ```
 
-Bản mới: nâng `version` trong `custom_components/dahua_talk/manifest.json`, thêm mục vào
-`CHANGELOG.md` — workflow tự tạo release.
+For a new release: bump `version` in `custom_components/dahua_talk/manifest.json`, document the changes in `CHANGELOG.md`, tag, and publish a GitHub Release.

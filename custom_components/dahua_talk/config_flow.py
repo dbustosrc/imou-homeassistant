@@ -1,17 +1,18 @@
-"""Thêm một camera: chọn LOẠI camera trước, rồi chỉ điền đúng những ô loại đó cần.
+"""Add a camera: choose the camera TYPE first, then fill only the fields that type needs.
 
-* **Imou / Dahua** — nói qua cổng 37777: IP, cổng, tài khoản, mật khẩu.
-* **EZVIZ** — kênh tiếng ngược RTSP: chỉ IP và MÃ XÁC MINH (tài khoản luôn ``admin``, cổng
-  554, luồng ``/Streaming/Channels/101`` — cố định với EZVIZ).
-* **Hikvision / camera ONVIF khác** — kênh tiếng ngược RTSP: IP, cổng, đường dẫn luồng,
-  tài khoản, mật khẩu.
+* **Imou / Dahua** — talk over port 37777: IP, port, username, password.
+* **EZVIZ** — RTSP backchannel: IP and VERIFICATION CODE only (username is always ``admin``, port
+  554, stream ``/Streaming/Channels/101`` — fixed on EZVIZ).
+* **Hikvision / other ONVIF cameras** — RTSP backchannel: IP, port, stream path,
+  username, password.
 
-Sửa sau khi thêm bằng "Cấu hình lại" — cùng các ô của đúng loại camera ấy, khoá bộ đàm giữ.
+Edit after setup via "Reconfigure" — shows the same fields for that camera type while keeping the intercom key.
 """
 
 from __future__ import annotations
 
 import logging
+import importlib.util
 from typing import Any
 from urllib.parse import quote
 
@@ -26,19 +27,21 @@ from .const import (CONF_LOAI, CONF_MIC_URL, CONF_NGHE_MIC, CONF_RTSP_PATH, CONF
 from .hik_talk import check_hik_talk
 from .sdk_tai import async_dam_bao_sdk
 from .rtsp_talk import NoBackchannelError, check_rtsp_talk
+from .const import (CONF_RTSP_PROFILE, RTSP_PROFILE_GENERIC, RTSP_PROFILE_REOLINK_PCMU,
+                    RTSP_PROFILE_REOLINK_HYBRID)
 from .talk import AuthError, TalkError, check_login
 
 _LOGGER = logging.getLogger(__name__)
 
 
 def loai_cua(d: dict[str, Any]) -> str:
-    """Loại camera của một mục; mục cũ (trước 0.2.1) suy ra từ cách nói."""
+    """Camera type for an entry; legacy entries (pre-0.2.1) infer it from the talk protocol."""
     return d.get(CONF_LOAI) or (LOAI_ONVIF if d.get(CONF_TALK) == TALK_RTSP else LOAI_IMOU)
 
 
 def _schema(loai: str, v: dict[str, Any], *, sua: bool = False) -> vol.Schema:
-    """Ô của đúng loại camera. ``sua``: mật khẩu KHÔNG điền sẵn (không gửi mật khẩu cũ ra
-    trình duyệt), để trống là giữ cũ; tên đổi bằng "Đổi tên" của HA."""
+    """Form schema for the given camera type. ``sua``: password is NOT pre-filled (never sent back
+    to the browser), leaving it blank keeps the existing one; rename via HA's standard rename."""
     s: dict[Any, Any] = {}
     if not sua:
         s[vol.Required(CONF_NAME, default=v.get(CONF_NAME, ""))] = str
@@ -48,6 +51,11 @@ def _schema(loai: str, v: dict[str, Any], *, sua: bool = False) -> vol.Schema:
     elif loai == LOAI_ONVIF:
         s[vol.Required(CONF_PORT, default=v.get(CONF_PORT, DEFAULT_RTSP_PORT))] = int
         s[vol.Required(CONF_RTSP_PATH, default=v.get(CONF_RTSP_PATH, DEFAULT_RTSP_PATH))] = str
+        s[vol.Optional(CONF_RTSP_PROFILE, default=v.get(CONF_RTSP_PROFILE, RTSP_PROFILE_GENERIC))] = vol.In({
+            RTSP_PROFILE_GENERIC: "Generic RTSP",
+            RTSP_PROFILE_REOLINK_PCMU: "Reolink PCMU (1024-byte frames)",
+            RTSP_PROFILE_REOLINK_HYBRID: "Reolink: Baichuan busy check + RTSP PCMU",
+        })
     if loai != LOAI_EZVIZ:
         s[vol.Required(CONF_USERNAME, default=v.get(CONF_USERNAME, "admin"))] = str
     if sua:
@@ -55,8 +63,8 @@ def _schema(loai: str, v: dict[str, Any], *, sua: bool = False) -> vol.Schema:
     else:
         s[vol.Required(CONF_PASSWORD, default=v.get(CONF_PASSWORD, ""))] = str
     if loai == LOAI_EZVIZ:
-        # EZVIZ: tick là nghe mic — URL tự dựng từ IP + mật khẩu (khỏi gõ mật khẩu vào URL,
-        # khỏi quên đổi "@" thành "%40"). Ô URL chỉ để dùng nguồn khác (vd qua go2rtc).
+        # EZVIZ: checking listen-to-mic auto-builds the URL from IP + password (avoids manual URL
+        # typing and forgetting to percent-encode "@"). The URL field overrides with a custom source (e.g. go2rtc).
         s[vol.Optional(CONF_NGHE_MIC, default=bool(v.get(CONF_NGHE_MIC, False)))] = bool
         s[vol.Optional(CONF_MIC_URL, default=v.get(_MIC_RIENG, ""))] = str
     else:
@@ -64,21 +72,21 @@ def _schema(loai: str, v: dict[str, Any], *, sua: bool = False) -> vol.Schema:
     return vol.Schema(s)
 
 
-#: URL mic người dùng TỰ GÕ (EZVIZ) — giữ riêng để form "Cấu hình lại" không hiện URL tự
-#: dựng (có mật khẩu) ra ô nhập.
+#: User-supplied custom mic URL (EZVIZ) — kept separately so Reconfigure does not expose the
+#: auto-built URL (which embeds the password) in the text input.
 _MIC_RIENG = "mic_url_rieng"
 
 
 def url_mic_ezviz(host: str, password: str) -> str:
-    """Luồng phụ EZVIZ (``/Streaming/Channels/102``, AAC 16 kHz) — đo thật 26/09/2026."""
+    """EZVIZ substream (``/Streaming/Channels/102``, 16 kHz AAC) — verified 2026-09-26."""
     return f"rtsp://admin:{quote(password, safe='')}@{host}:554/Streaming/Channels/102"
 
 
 def _day_du(loai: str, v: dict[str, Any], hik: bool = False) -> dict[str, Any]:
-    """Điền những gì loại camera đã cố định (cách nói, cổng, tài khoản, luồng).
+    """Fill in fixed defaults for the camera type (talk protocol, port, username, stream path).
 
-    ``hik``: EZVIZ nói qua HCNetSDK cổng 8000 (có SDK trong /config/hcnetsdk/lib) thay vì kênh
-    ngược RTSP — đo thật 28/09/2026: H6C không có kênh ngược, có đời EZVIZ có mà loa câm."""
+    ``hik``: EZVIZ talks via HCNetSDK port 8000 (SDK present in /config/hcnetsdk/lib) instead of RTSP
+    backchannel — measured 2026-09-28: H6C has no backchannel, and some EZVIZ models accept RTSP but stay silent."""
     v = {**v, CONF_LOAI: loai}
     if loai == LOAI_IMOU:
         v[CONF_TALK] = TALK_DAHUA
@@ -88,8 +96,8 @@ def _day_du(loai: str, v: dict[str, Any], hik: bool = False) -> dict[str, Any]:
     if loai == LOAI_EZVIZ:
         v.update({CONF_USERNAME: "admin", CONF_PORT: DEFAULT_RTSP_PORT,
                   CONF_RTSP_PATH: DEFAULT_RTSP_PATH})
-        # URL mic người dùng tự gõ (nguồn khác, vd qua go2rtc) thắng; không gõ mà có tick
-        # "nghe mic" thì dựng từ IP + mật khẩu hiện tại (đổi mật khẩu là URL đổi theo).
+        # Custom mic URL typed by the user (e.g. via go2rtc) takes precedence; otherwise, if
+        # "listen to mic" is enabled, derive it from current IP + password (updates on password change).
         rieng = str(v.get(_MIC_RIENG) or "").strip()
         v[_MIC_RIENG] = rieng
         v[CONF_MIC_URL] = rieng or (url_mic_ezviz(v[CONF_HOST], v.get(CONF_PASSWORD, ""))
@@ -100,12 +108,12 @@ def _day_du(loai: str, v: dict[str, Any], hik: bool = False) -> dict[str, Any]:
 
 
 def _tu_form(loai: str, vao: dict[str, Any]) -> dict[str, Any]:
-    """Ô URL mic của form EZVIZ là URL TỰ GÕ (nguồn khác); URL dùng thật do ``_day_du`` dựng."""
+    """On the EZVIZ form, mic_url is the user's custom URL; the effective URL is built by ``_day_du``."""
     return {**vao, _MIC_RIENG: vao.get(CONF_MIC_URL, "")} if loai == LOAI_EZVIZ else vao
 
 
 def _url_mic(v: dict[str, Any]) -> str | None:
-    """URL mic đã gọt; None nếu sai dạng."""
+    """Trimmed mic URL, or None if the scheme is invalid."""
     mic = str(v.get(CONF_MIC_URL) or "").strip()
     if mic and not mic.lower().startswith(("rtsp://", "http://", "https://")):
         return None
@@ -113,26 +121,35 @@ def _url_mic(v: dict[str, Any]) -> str | None:
 
 
 def _ket_noi(v: dict[str, Any]) -> tuple:
-    """Những gì quyết định cách nói với camera — đổi thì phải đăng nhập thử lại."""
+    """Connection parameters governing talkback — changing any of these triggers a fresh login check."""
     t = (v.get(CONF_HOST), v.get(CONF_TALK), v.get(CONF_PORT), v.get(CONF_USERNAME),
          v.get(CONF_PASSWORD))
-    return t + ((v.get(CONF_RTSP_PATH),) if v.get(CONF_TALK) == TALK_RTSP else ())
+    return t + ((v.get(CONF_RTSP_PATH), v.get(CONF_RTSP_PROFILE, RTSP_PROFILE_GENERIC))
+                if v.get(CONF_TALK) == TALK_RTSP else ())
 
 
 class DahuaTalkConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     async def _dang_nhap_thu(self, v: dict[str, Any], errors: dict[str, str]) -> bool:
-        # Đăng nhập thử MỘT lần: sai thì báo, không thử lại — camera khoá phiên sau vài
-        # lần sai. RTSP thì chỉ hỏi camera có kênh ngược (DESCRIBE), không phát gì.
+        # Single login attempt: report failure without retrying — cameras lock accounts after a few
+        # bad attempts. For RTSP, only probe backchannel support (DESCRIBE) without emitting audio.
         try:
             if v[CONF_TALK] == TALK_HIK:
                 await self.hass.async_add_executor_job(
                     check_hik_talk, v[CONF_HOST], v[CONF_USERNAME], v[CONF_PASSWORD],
                     self.hass.config.path(HIK_SDK_DIR))
             elif v[CONF_TALK] == TALK_RTSP:
+                profile = v.get(CONF_RTSP_PROFILE, RTSP_PROFILE_GENERIC)
+                if profile == RTSP_PROFILE_REOLINK_HYBRID and importlib.util.find_spec('reolink_aio') is None:
+                    errors['base'] = 'reolink_sdk_missing'
+                    return False
+                check = check_rtsp_talk
+                if profile != RTSP_PROFILE_GENERIC:
+                    from functools import partial
+                    check = partial(check_rtsp_talk, profile=RTSP_PROFILE_REOLINK_PCMU)
                 await self.hass.async_add_executor_job(
-                    check_rtsp_talk, v[CONF_HOST], v[CONF_USERNAME], v[CONF_PASSWORD],
+                    check, v[CONF_HOST], v[CONF_USERNAME], v[CONF_PASSWORD],
                     v[CONF_PORT], v[CONF_RTSP_PATH])
             else:
                 await self.hass.async_add_executor_job(
@@ -147,7 +164,7 @@ class DahuaTalkConfigFlow(ConfigFlow, domain=DOMAIN):
         return not errors
 
     async def _co_hik(self, loai: str) -> bool:
-        """EZVIZ nói qua HCNetSDK được không — chưa có SDK thì tự tải (`sdk_tai`)."""
+        """Return whether EZVIZ can use HCNetSDK — auto-downloads the SDK via ``sdk_tai`` if missing."""
         return loai == LOAI_EZVIZ and await async_dam_bao_sdk(self.hass)
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -177,7 +194,7 @@ class DahuaTalkConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_reconfigure(
             self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Sửa IP / tài khoản / URL mic mà GIỮ khoá bộ đàm (dòng go2rtc đã dán vẫn đúng)."""
+        """Update IP / credentials / mic URL while preserving the intercom key (go2rtc config stays valid)."""
         entry = self._get_reconfigure_entry()
         loai = loai_cua(entry.data)
         errors: dict[str, str] = {}
@@ -194,7 +211,7 @@ class DahuaTalkConfigFlow(ConfigFlow, domain=DOMAIN):
             elif (_ket_noi(moi) == _ket_noi(_day_du(loai, dict(entry.data),
                                                     entry.data.get(CONF_TALK) == TALK_HIK))
                   or await self._dang_nhap_thu(moi, errors)):
-                # Chỉ đổi URL mic thì không đăng nhập lại camera.
+                # Skip camera re-login when only the mic URL changed.
                 return self.async_update_reload_and_abort(
                     entry, unique_id=uid, data_updates={**moi, CONF_MIC_URL: mic})
         return self.async_show_form(

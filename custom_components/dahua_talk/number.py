@@ -1,4 +1,4 @@
-"""Mức tăng mic (dB): mic camera nhỏ, nói cách vài mét không tới ngưỡng từ gọi."""
+"""Mic gain (dB): camera mics are quiet and may not reach wake-word threshold from a few meters away."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ class DahuaTalkMicGain(DahuaTalkEntity, RestoreNumber):
 
 
 class DahuaTalkMuteAfterSpeaking(DahuaTalkEntity, RestoreNumber):
-    """Giây che mic vệ tinh sau khi loa nói xong (issue #3: đuôi câu trả lời lọt vào mic, vệ tinh tự đánh thức)."""
+    """Seconds to mute the satellite mic after speaker playback ends (issue #3: reply tail leaks into mic, causing self-wake)."""
 
     _attr_translation_key = "mute_after_speaking"
     _attr_entity_category = EntityCategory.CONFIG

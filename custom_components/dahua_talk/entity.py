@@ -1,4 +1,4 @@
-"""Thực thể gốc: gắn mọi thực thể của một camera vào cùng một thiết bị."""
+"""Base entity: attaches all entities of a camera to the same device."""
 
 from __future__ import annotations
 

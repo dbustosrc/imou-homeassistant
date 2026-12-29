@@ -28,6 +28,7 @@ from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.core import HomeAssistant
 
 from .const import ABORT_WAIT_SECONDS
+from .audio_timing import AudioTiming
 from .baichuan_gate import TalkChannelBusy, TalkChannelUnavailable
 from .error_logging import log_exception, log_stderr
 from .rtsp_talk import TalkAbortedError
@@ -264,7 +265,8 @@ class Speaker:
                huy: threading.Event | None = None,
                done_ev: threading.Event | None = None,
                done_async: asyncio.Event | None = None,
-               loop: asyncio.AbstractEventLoop | None = None) -> float:
+               loop: asyncio.AbstractEventLoop | None = None,
+               timing: AudioTiming | None = None) -> float:
         """Executor worker thread: open talk session, pump PCM, and signal real thread exit."""
         giay = bo = 0.0
         huy = huy or threading.Event()
@@ -273,11 +275,15 @@ class Speaker:
             if huy.is_set():
                 return 0.0
             session = self._mo_phien()
+            if timing is not None and hasattr(session, "audio_timing"):
+                session.audio_timing = timing
             if hasattr(session, "_abort") and isinstance(getattr(session, "_abort"), threading.Event):
                 session._abort = huy
             with self._state_lock:
                 self._active_session = session
             with session as s:
+                if timing is not None:
+                    timing.mark("transport_ready")
                 ra = int(getattr(s, "tan_so", TAN_SO))
                 khoi = KHOI * ra // TAN_SO                  # 40 ms
                 supports_abort = self._send_pcm_supports_abort(s)
@@ -328,6 +334,9 @@ class Speaker:
                     "rtp_payload_bytes": getattr(session, "rtp_payload_bytes", None),
                     "rtp_padding_bytes": getattr(session, "rtp_padding_bytes", None),
                 })
+            if timing is not None:
+                timing.mark("playback_finished")
+                self.playback_diagnostics["audio_timing"] = timing.snapshot()
             with self._state_lock:
                 if session is not None and self._active_session is session:
                     self._active_session = None
@@ -361,7 +370,8 @@ class Speaker:
                 self._lock.release()
 
     async def async_play_pcm(self, chunks: AsyncIterator, tan_so: int = TAN_SO,
-                             song: bool = False, huy: threading.Event | None = None) -> float:
+                             song: bool = False, huy: threading.Event | None = None,
+                             timing: AudioTiming | None = None) -> float:
         """Play a PCM16 mono stream at ``tan_so`` Hz and return seconds transmitted.
 
         Retains ``self._lock`` until the executor worker finishes or reaches
@@ -426,9 +436,13 @@ class Speaker:
                             break
                         if khuc:
                             pcm = khuc[1] if song else khuc
+                            if timing is not None:
+                                timing.mark("first_pcm")
                             self.playback_diagnostics["source_pcm_bytes"] += len(pcm)
                             if viec is None:
                                 if self.admission is not None and not song:
+                                    if timing is not None:
+                                        timing.mark("admission_started")
                                     try:
                                         await self._check_admission(abort_async)
                                     except (TalkChannelBusy, TalkChannelUnavailable) as exc:
@@ -437,6 +451,9 @@ class Speaker:
                                         if self.on_human_priority is not None:
                                             self.on_human_priority("external_channel_" + result)
                                         raise
+                                    finally:
+                                        if timing is not None:
+                                            timing.mark("admission_finished")
                                     self.playback_diagnostics["baichuan_admission"] = "available"
                                 if huy.is_set() or abort_async.is_set():
                                     break
@@ -444,7 +461,7 @@ class Speaker:
                                     self._live_worker_done = done_ev
                                     self._live_worker_done_async = done_async
                                 viec = self.hass.async_add_executor_job(
-                                    self._phien, hang, tan_so, song, huy, done_ev, done_async, loop
+                                    self._phien, hang, tan_so, song, huy, done_ev, done_async, loop, timing
                                 )
                             hang.put(khuc)
                 finally:
@@ -495,6 +512,8 @@ class Speaker:
                     huy.clear()
                 raise
             finally:
+                if timing is not None:
+                    self.playback_diagnostics["audio_timing"] = timing.snapshot()
                 if viec is None:
                     done_ev.set()
                     done_async.set()
@@ -602,6 +621,7 @@ class Speaker:
         self,
         byte_chunks: AsyncIterator[bytes],
         huy: threading.Event | None = None,
+        timing: AudioTiming | None = None,
     ) -> float:
         """Incrementally parse a streamed WAV response and play PCM without buffering the full clip."""
         huy = huy or threading.Event()
@@ -616,6 +636,8 @@ class Speaker:
             pcm = parser.feed(raw)
             if parser.header_ready:
                 first_pcm = pcm
+                if timing is not None:
+                    timing.mark("first_pcm")
                 break
 
         if huy.is_set():
@@ -643,4 +665,5 @@ class Speaker:
                     except Exception:  # noqa: BLE001
                         pass
 
-        return await self.async_play_pcm(_pcm_stream(), tan_so=src_rate, huy=huy)
+        return await self.async_play_pcm(_pcm_stream(), tan_so=src_rate, huy=huy,
+            **({"timing": timing} if timing is not None else {}))

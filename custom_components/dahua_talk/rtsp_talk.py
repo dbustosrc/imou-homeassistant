@@ -127,6 +127,7 @@ class RtspTalkSession:
             raise TalkError("Unknown RTSP audio profile")
         self.profile = profile
         self.rtp_packets_sent = 0
+        self.audio_timing = None
         self.rtp_payload_bytes = 0
         self.rtp_padding_bytes = 0
         self._pending_g711 = bytearray()
@@ -369,6 +370,8 @@ class RtspTalkSession:
                 if self.is_aborted(abort) or self.sock is None:
                     break
                 self.sock.sendall(b"$\x00" + struct.pack(">H", len(rtp)) + rtp)
+            if self.rtp_packets_sent == 0 and self.audio_timing is not None:
+                self.audio_timing.mark("first_rtp")
             sent_bytes += len(slice_pcm)
             self.rtp_packets_sent += 1
             self.rtp_payload_bytes += len(tai)
@@ -388,6 +391,8 @@ class RtspTalkSession:
             if self.is_aborted(abort) or self.sock is None:
                 return False
             self.sock.sendall(b"$" + bytes([self._rtp_channel]) + struct.pack(">H", len(rtp)) + rtp)
+        if self.rtp_packets_sent == 0 and self.audio_timing is not None:
+            self.audio_timing.mark("first_rtp")
         self.rtp_packets_sent += 1
         self.rtp_payload_bytes += len(payload)
         self._seq = (self._seq + 1) & 0xFFFF

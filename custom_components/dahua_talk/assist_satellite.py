@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import struct
@@ -48,6 +49,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import DahuaTalkConfigEntry
 from .const import DOMAIN, EVENT_SESSION, MIC_CHUNK, MIC_RATE
 from .baichuan_gate import TalkChannelBusy
+from .audio_timing import AudioTiming
 from .error_logging import log_exception, log_stderr, redact_secrets
 from .entity import DahuaTalkEntity
 from .session_control import WavParseError
@@ -160,6 +162,8 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         self._last_stt_text: str | None = None
         self._loi_code: str | None = None
         self._loi_luot: str | None = None
+        self._turn_audio_timing: AudioTiming | None = None
+        self._last_audio_timing: dict[str, Any] | None = None
 
     # ── HA Satellite Configuration ────────────────────────────────────────────
 
@@ -191,6 +195,8 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         snap = self._data.session.snapshot(talk_channel_active=self._data.speaker.playing)
         snap["on_demand_mode"] = self._data.on_demand_mode
         snap["baichuan_gate_enabled"] = self._data.speaker.admission is not None
+        if self._last_audio_timing is not None:
+            snap["last_audio_timing"] = self._last_audio_timing
         return snap
 
     @callback
@@ -334,6 +340,18 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         self._loi_code = None
         self._loi_luot = None
         self._tts_xong.clear()
+        self._turn_audio_timing = AudioTiming(generation=generation,
+            session_id=session_id, correlation_id=correlation_id)
+
+    def _publish_audio_timing(self, timing: AudioTiming | None) -> None:
+        if timing is None:
+            return
+        timing.mark("turn_finished")
+        self._last_audio_timing = timing.snapshot()
+        self.hass.bus.async_fire(f"{DOMAIN}_audio_timing", {
+            "entity_id": self.entity_id, "timing": self._last_audio_timing})
+        _LOGGER.info("%s: audio timing %s", self.entity_id, json.dumps(self._last_audio_timing))
+        self.async_write_ha_state()
 
     async def _chay(self) -> None:
         await self._cho_o_chon()
@@ -377,6 +395,7 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
                     await self._tts_xong.wait()
                 if not self._dang_noi and self.state == "responding":
                     self.tts_response_finished()
+                self._publish_audio_timing(self._turn_audio_timing)
                 if self._tiep:
                     nghi_loi = 0.0
                     continue
@@ -535,6 +554,8 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         if luong is None:
             return False
         self._tts_started_for_turn = True
+        if self._turn_audio_timing is not None:
+            self._turn_audio_timing.mark("tts_requested")
         self._co_tts = True
         self._data.session.phase = "responding"
         self._emit_session_event(
@@ -545,13 +566,26 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         )
         self._tts_task = self._entry.async_create_background_task(
             self.hass,
-            self._phat_tts(luong, self._turn_gen, self._turn_abort),
+            self._phat_tts(luong, self._turn_gen, self._turn_abort, self._turn_audio_timing),
             f"{self.entity_id} tts",
         )
         return True
 
     def on_pipeline_event(self, event: PipelineEvent) -> None:
         data = event.data or {}
+        timing = self._turn_audio_timing
+        if timing is not None:
+            if event.type is PipelineEventType.RUN_START:
+                timing.context(pipeline_id=data.get("pipeline"), conversation_id=data.get("conversation_id"))
+                timing.mark("run_start")
+            elif event.type is PipelineEventType.STT_END:
+                timing.mark("stt_end")
+            elif event.type is PipelineEventType.INTENT_START:
+                timing.mark("intent_start")
+            elif event.type is PipelineEventType.INTENT_END:
+                timing.mark("intent_end")
+            elif event.type is PipelineEventType.INTENT_PROGRESS and (data.get("chat_log_delta") or {}).get("content"):
+                timing.mark("first_text")
         if event.type is PipelineEventType.RUN_START:
             tts_out = data.get("tts_output") or {}
             self._turn_tts_token = tts_out.get("token")
@@ -677,6 +711,7 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         luong: tts.ResultStream,
         expected_gen: int | None = None,
         abort: threading.Event | None = None,
+        timing: AudioTiming | None = None,
     ) -> None:
         if expected_gen is None:
             expected_gen = self._data.session.audio_generation
@@ -691,7 +726,9 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
             if ext == "wav":
                 async with asyncio.timeout(_TTS_STREAM_TOI_DA):
                     await self._data.speaker.async_play_wav_stream(
-                        self._tts_chunks(luong), huy=abort
+                        self._tts_chunks(luong), huy=abort,
+                        **({"timing": timing} if timing is not None and _supports_kwarg(
+                            self._data.speaker.async_play_wav_stream, "timing") else {})
                     )
             else:
                 async with asyncio.timeout(_TTS_GOM_TOI_DA):
@@ -936,6 +973,7 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
         self._prepare_turn_state(
             gen, abort, correlation_id=self._data.session.active_correlation_id, session_id=session_id,
         )
+        timing = self._turn_audio_timing
         try:
             self._data.session.phase = "listening"
             self.async_write_ha_state()
@@ -974,6 +1012,7 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
                 self._session_task = None
             if self._session_abort is abort:
                 self._session_abort = None
+        self._publish_audio_timing(timing)
         result = {
             "started": True, "generation": gen, "session_id": session_id,
             "conversation_id": conversation_id,
@@ -983,6 +1022,7 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
             "speech_started": self._vad_speech_started,
             "error_code": self._loi_code, "error": self._loi_luot,
             "aborted": abort.is_set() or not self._data.session.is_generation_current(gen),
+            "audio_timing": timing.snapshot() if timing is not None else None,
         }
         self._emit_session_event(
             "turn_completed", generation=gen,

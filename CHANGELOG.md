@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.0 - 2026-12-29
+
+- Add content-free per-turn audio timing: first decoded PCM, admission start/end, transport readiness and first successfully written RTP packet, correlated with native Assist intent and text events using a monotonic clock.
+- Expose the completed timing record in the one-turn service response, satellite state and `dahua_talk_audio_timing` event. A sender RTP timestamp does not assert camera receipt or acoustic playback.
+- Preserve native WAV TTS, conversation-provider settings, playback cancellation, human priority and existing transport behavior. No conversation policy, recordings or request limits are added.
+
 ## 0.15.1 - 2026-12-29
 
 - Request native WAV audio without forcing the camera sample rate, channel count or sample width on the TTS provider. Compatible Wyoming/Piper output can pass through Home Assistant without an intermediate FFmpeg conversion. The existing incremental WAV reader discovers its format and Speaker performs the required adaptation at the camera transport boundary.

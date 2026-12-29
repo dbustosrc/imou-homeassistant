@@ -223,6 +223,20 @@ Cloudflare Tunnel and Nabu Casa proxy the HA web UI only; they **do not carry `g
 
 ## Development
 
+### Assist audio timing
+
+Each completed one-turn Assist response includes `audio_timing`; the satellite also exposes
+`last_audio_timing` and emits `dahua_talk_audio_timing`. Records contain no text, audio or
+camera credentials. UTC marks are paired with offsets measured by `monotonic_ns` for native
+intent start/end, first text, TTS consumption, first decoded PCM, admission, transport
+readiness and the first successful RTP socket write. `first_rtp_before_intent_end` and
+`first_pcm_before_intent_end` are unknown until both corresponding marks exist.
+
+These marks distinguish incremental production/transmission from complete-response
+buffering. The first RTP mark identifies a successful sender-side write, not camera receipt
+or audible playback. Missing marks remain absent rather than being inferred from entity
+states. The last timing record is retained in normal state history; no recording is made.
+
 Resource-safety rules are documented in [docs/QUY-TAC-TAI-NGUYEN.md](docs/QUY-TAC-TAI-NGUYEN.md) and enforced via AST checks in `tests/test_quy_tac_tai_nguyen.py`.
 
 ```bash

@@ -34,9 +34,9 @@ async def test_first_rtp_is_sent_while_source_and_intent_are_still_open(hass):
     data = wav.getvalue()
 
     async def source():
-        yield data[:44+2048]
+        yield data[:44+2560]
         await finish.wait()
-        yield data[44+2048:]
+        yield data[44+2560:]
 
     # The parser, speaker worker, G.711 encoder and socket write boundary are real.
     # Only opening/closing a physical camera and its acoustic drain are mocked.

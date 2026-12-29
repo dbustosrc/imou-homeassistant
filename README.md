@@ -1,5 +1,7 @@
 # Assist Camera — Speaker, Intercom, and Assist Satellite for Imou / Dahua / EZVIZ / ONVIF Cameras
 
+TTS requests preserve the provider's native WAV sample rate, channel count and sample width. With compatible Wyoming/Piper output, Home Assistant does not need an intermediate FFmpeg conversion. The incremental WAV reader discovers the actual format; the required camera sample rate and G.711 encoding are handled at the transport boundary.
+
 Reolink users can opt into [Baichuan admission with RTSP playback](docs/REOLINK-HYBRID.md).
 It uses the Reolink SDK version supplied by Home Assistant and yields on a busy
 speaker before each automated turn, without an experimental audio library.

@@ -180,12 +180,10 @@ class DahuaTalkSatellite(DahuaTalkEntity, AssistSatelliteEntity):
 
     @property
     def tts_options(self) -> dict[str, Any] | None:
-        return {
-            tts.ATTR_PREFERRED_FORMAT: "wav",
-            tts.ATTR_PREFERRED_SAMPLE_RATE: self._data.speaker.tan_so,
-            tts.ATTR_PREFERRED_SAMPLE_CHANNELS: 1,
-            tts.ATTR_PREFERRED_SAMPLE_BYTES: 2,
-        }
+        # Keep the provider's native PCM properties. The incremental WAV reader
+        # discovers rate/channels; Speaker adapts only at the camera boundary.
+        # Requesting the camera rate here adds an unnecessary Core FFmpeg stage.
+        return {tts.ATTR_PREFERRED_FORMAT: "wav"}
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

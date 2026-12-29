@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.1 - 2026-12-29
+
+- Request native WAV audio without forcing the camera sample rate, channel count or sample width on the TTS provider. Compatible Wyoming/Piper output can pass through Home Assistant without an intermediate FFmpeg conversion. The existing incremental WAV reader discovers its format and Speaker performs the required adaptation at the camera transport boundary.
+- Preserve native conversation-provider settings, audio cancellation, human-priority admission and existing playback behavior. No new configuration parameters or request limits are introduced.
+
 ## 0.15.0 - 2026-12-28
 
 Consolidated release on `main` built on top of upstream `v0.9.6`, preserving full backwards compatibility with Imou/Dahua (ports 8086/37777), EZVIZ (HCNetSDK port 8000 and RTSP), and generic ONVIF cameras while adding opt-in Reolink support, cooperative audio cancellation, progressive TTS streaming, and generic one-turn Assist audio leases.

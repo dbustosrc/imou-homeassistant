@@ -19,6 +19,12 @@ from custom_components.dahua_talk.speaker import Speaker, AudioSourceError
 from .test_doorbell_concierge import _entry, _setup_entry
 
 
+async def test_tts_requests_native_wav_without_forcing_camera_pcm(hass):
+    entry = _entry()
+    _, _, satellite, _, _ = await _setup_entry(hass, entry)
+    assert satellite.tts_options == {satellite_module.tts.ATTR_PREFERRED_FORMAT: "wav"}
+
+
 async def test_continuous_loop_cancellation_collects_microphone(hass):
     entry=_entry()
     _,_,satellite,_,_ = await _setup_entry(hass,entry)
